@@ -258,7 +258,10 @@ fn build_engine(
                 return false;
             }
             crate::store::MessageStore::open(&dbp)
-                .and_then(|mut s| s.thread_kv_set(PLUGIN_KV_THREAD, &format!("{prefix}{key}"), val))
+                .and_then(|mut s| {
+                    s.thread_kv_set(PLUGIN_KV_THREAD, &format!("{prefix}{key}"), val)?;
+                    Ok(())
+                })
                 .is_ok()
         });
     }
