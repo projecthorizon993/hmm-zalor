@@ -465,7 +465,7 @@ impl PluginBus {
             let mut scope = Scope::new();
             scope.push("ev", Dynamic::from(ev_map.clone()));
             scope.push("plugin_name", p.name.clone());
-            let res = engine.eval_ast_with_scope(&mut scope, &ast);
+            let res: Dynamic = engine.eval_ast_with_scope(&mut scope, &ast);
             p.runs += 1;
             match res {
                 Ok(_) => {
