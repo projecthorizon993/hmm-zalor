@@ -13,8 +13,8 @@ use session::Session;
 pub use zalo_rust::{
     account_manager, agent, api_mcp, audio, auth, call, chat, clock, crypto, data_dir, endpoints,
     feed, gui, history_sync, llm, logger, login, media, media_resources, message_model,
-    param_cipher, qr, reactions, scheduler, session, single_instance, socket, storage_manager,
-    store, tg_bridge, tui, ui, unread, updater, voip_log,
+    param_cipher, plugins, qr, reactions, scheduler, session, single_instance, socket,
+    storage_manager, store, tg_bridge, tui, ui, unread, updater, voip_log,
 };
 
 pub const POLL_SECS: u64 = 4;
@@ -80,6 +80,13 @@ fn main() -> Result<()> {
         });
     }
     let data_path = data_dir::initialize(&args)?;
+    let plugins_dir = args
+        .iter()
+        .position(|a| a == "--plugins-dir")
+        .and_then(|i| args.get(i + 1))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| data_path.join("plugins"));
+    let _ = plugins::init(plugins_dir, store::db_path_for_account(""));
     if args.iter().any(|a| a == "--print-data-dir") {
         println!("{}", data_path.display());
         return Ok(());
@@ -343,6 +350,9 @@ fn main() -> Result<()> {
         .unwrap_or("")
         .to_string();
     let cli_db = store::db_path_for_account(&cli_uin);
+    if let Some(b) = plugins::bus() {
+        b.set_db_path(cli_db.clone());
+    }
     if force_mcp {
         account_manager::set_active_uin(&cli_uin);
         let shared = std::sync::Arc::new(tokio::sync::Mutex::new(s));
@@ -403,6 +413,9 @@ fn main() -> Result<()> {
         let mut initial_threads = chat::load_threads_cache_for(startup_uin);
         // Hydrate từ đúng account DB (read-point/vanish/note lưu theo acc, #119).
         let startup_db = store::db_path_for_account(startup_uin);
+        if let Some(b) = plugins::bus() {
+            b.set_db_path(startup_db.clone());
+        }
         store::load_history_into_threads(
             &startup_db,
             &mut initial_threads,
@@ -568,6 +581,9 @@ fn main() -> Result<()> {
     let mut initial_threads = chat::load_threads_cache();
     let tui_uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or("");
     let tui_db = store::db_path_for_account(tui_uin);
+    if let Some(b) = plugins::bus() {
+        b.set_db_path(tui_db.clone());
+    }
     store::load_history_into_threads(&tui_db, &mut initial_threads, 200);
     if s.login.is_some() && server_ok && !offline_mode {
         match chat::get_friends(&s).await {

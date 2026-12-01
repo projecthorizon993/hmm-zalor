@@ -749,6 +749,53 @@ pub enum WorkerCmd {
 pub(super) static WORKER_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<WorkerCmd>> =
     std::sync::OnceLock::new();
 
+/// Feed freshly arrived threads into the plugin bus, then requeue the actions
+/// plugins enqueued through the normal command channel (plugins never open sockets).
+pub(super) fn feed_plugins(threads: &[crate::chat::Thread]) {
+    let Some(bus) = crate::plugins::bus() else {
+        return;
+    };
+    bus.reload_if_changed();
+    for t in threads {
+        for m in &t.messages {
+            crate::plugins::emit_message(t, m);
+        }
+    }
+    for action in bus.drain_actions() {
+        let Some(tx) = WORKER_TX.get() else {
+            break;
+        };
+        let is_group = KNOWN_THREADS
+            .lock()
+            .ok()
+            .and_then(|k| {
+                k.iter()
+                    .find(|(id, _, _)| *id == action.thread_id)
+                    .map(|(_, _, g)| *g)
+            })
+            .unwrap_or(false);
+        match action.kind.as_str() {
+            "send" => {
+                let _ = tx.send(WorkerCmd::SendMessage {
+                    to_id: action.thread_id,
+                    text: action.text,
+                    is_group,
+                });
+            }
+            "sticker" => {
+                let _ = tx.send(WorkerCmd::SendSticker {
+                    to_id: action.thread_id,
+                    sticker_id: action.sticker_id,
+                    cate_id: action.sticker_cate_id,
+                    sticker_type: action.sticker_type,
+                    is_group,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
 static QR_LOGIN_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -1820,6 +1867,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         GuiEvent::LiveThreadsUpdated(ws_threads.clone()),
                                                     );
                                                     ctx_ws.request_repaint();
+                                                    feed_plugins(&ws_threads);
                                                     let needs_resolve = ws_threads.iter().any(|t| {
                                                         !t.presentation.contact_name
                                                             && (t.name.is_empty()
@@ -3190,6 +3238,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     let _ = gui_tx_clone
                                                         .send(GuiEvent::LiveThreadsUpdated(temp_threads.clone()));
                                                     ctx_clone.request_repaint();
+                                                    feed_plugins(&temp_threads);
                                                 }
                                                 let needs_resolve = temp_threads.iter().any(|t| {
                                                     !t.presentation.contact_name

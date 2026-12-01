@@ -21,6 +21,8 @@ pub mod message_navigation;
 pub mod param_cipher;
 /// Group poll detail, vote state and request params.
 pub mod poll;
+/// App-wide plugin loader & event receiver (sandboxed Rhai plugins from the plugins dir).
+pub mod plugins;
 pub mod qr;
 pub mod reactions;
 pub mod session;
