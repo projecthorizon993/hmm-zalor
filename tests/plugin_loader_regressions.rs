@@ -255,7 +255,7 @@ fn snapshot_exposes_kind_permissions_and_logs_for_gui() {
     let dir = sandbox();
     fs::write(
         dir.join("ui_demo.rhai"),
-        r#"# @plugin name=ui_demo version=1.4.0 permissions=messages,storage description="Demo plugin for GUI"
+        r#"# @plugin name=ui_demo version=1.4.0 permissions=messages,ui description="Demo plugin for GUI"
 fn on_message(ev) {
     log("gui-visible-log");
 }
@@ -278,7 +278,7 @@ fn on_message(ev) {
     assert_eq!(demo.kind, "rhai");
     assert_eq!(demo.version, "1.4.0");
     assert_eq!(demo.description, "Demo plugin for GUI");
-    assert_eq!(demo.permissions, vec!["messages", "storage"]);
+    assert_eq!(demo.permissions, vec!["messages", "ui"]);
     assert!(demo.enabled);
     assert!(!demo.error_disabled);
     assert_eq!(demo.runs, 3);

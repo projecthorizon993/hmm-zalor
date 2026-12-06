@@ -718,8 +718,20 @@ impl PluginBus {
         let manifest = parse_manifest(&code, &stem);
         let enabled = state.is_enabled(&manifest.name, manifest.enabled);
         let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let compile_code: String = code
+            .lines()
+            .map(|l| {
+                let t = l.trim_start();
+                if t.starts_with("# @plugin") || t.starts_with("#@plugin") {
+                    l.replacen('#', "//", 1)
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         let compile_engine = build_compile_engine();
-        let (ast, compile_error, hooks) = match compile_engine.compile(&code) {
+        let (ast, compile_error, hooks) = match compile_engine.compile(&compile_code) {
             Ok(ast) => {
                 let hooks = LifecycleHooks::from_ast(&ast);
                 (Some(ast), None, hooks)
