@@ -894,7 +894,7 @@ fn dispatch_plugin_actions(
 }
 
 fn spawn_send_text_message(
-    session_clone: Arc<tokio::sync::Mutex<Session>>,
+    session_clone: std::sync::Arc<tokio::sync::Mutex<Session>>,
     gui_tx_clone: GuiTx,
     ctx_clone: egui::Context,
     to_id: String,

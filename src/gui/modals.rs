@@ -6076,8 +6076,7 @@ impl ZaloGuiApp {
                                                 ui.add_space(4.0);
                                             }
                                             ui.add_space(4.0);
-                                            if ui
-                                                .add(settings_btn_primary(pal, "Lưu cấu hình"))
+                                            if settings_btn_primary(ui, pal, "Lưu cấu hình")
                                                 .on_hover_cursor(CursorIcon::PointingHand)
                                                 .clicked()
                                             {

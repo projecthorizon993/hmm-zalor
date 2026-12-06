@@ -3330,8 +3330,10 @@ impl CallBridge {
                                     );
                                     handle_call_plugin_actions(actions, cid, is_grp, &cmd_tx_answer);
                                 }
+                            } else {
                                 drop(guard);
-                                ctx_clone.request_repaint();
+                            }
+                            ctx_clone.request_repaint();
 
                                 if is_group {
                                     let clean_gid = thread_id
