@@ -80,6 +80,10 @@ fn main() -> Result<()> {
         });
     }
     let data_path = data_dir::initialize(&args)?;
+    if args.iter().any(|a| a == "--print-data-dir") {
+        println!("{}", data_path.display());
+        return Ok(());
+    }
     let plugins_dir = args
         .iter()
         .position(|a| a == "--plugins-dir")
@@ -87,10 +91,6 @@ fn main() -> Result<()> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| data_path.join("plugins"));
     let _ = plugins::init(plugins_dir, store::db_path_for_account(""));
-    if args.iter().any(|a| a == "--print-data-dir") {
-        println!("{}", data_path.display());
-        return Ok(());
-    }
     std::panic::set_hook(Box::new(|info| {
         use std::io::Write;
         let ts = std::time::SystemTime::now()
