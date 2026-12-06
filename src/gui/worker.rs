@@ -764,6 +764,12 @@ pub enum WorkerCmd {
 pub(super) static WORKER_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<WorkerCmd>> =
     std::sync::OnceLock::new();
 
+pub(crate) fn send_worker_cmd(cmd: WorkerCmd) {
+    if let Some(tx) = WORKER_TX.get() {
+        let _ = tx.send(cmd);
+    }
+}
+
 /// Feed freshly arrived threads into the plugin bus, then requeue the actions
 /// plugins enqueued through the normal command channel (plugins never open sockets).
 /// Returns `true` if any plugin requested `suppress_notify`.
@@ -819,13 +825,20 @@ fn dispatch_plugin_actions(
             })
             .unwrap_or(false);
         match action.kind.as_str() {
-            "send" => {
+            "send" | "send_busy_reply" => {
                 let _ = tx.send(WorkerCmd::SendPluginMessage {
                     to_id: action.thread_id,
                     text: action.text,
                     is_group,
                 });
             }
+            "reject_call" => {
+                let _ = tx.send(WorkerCmd::AnswerCall {
+                    accept: false,
+                    cam_start_off: true,
+                });
+            }
+            "suppress_call_ring" => {}
             "sticker" => {
                 let _ = tx.send(WorkerCmd::SendSticker {
                     to_id: action.thread_id,

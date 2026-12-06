@@ -53,6 +53,12 @@ pub struct PluginEvent {
     pub is_reply: bool,
     pub command: String,
     pub args: String,
+    pub call_state: String,
+    pub call_id: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub is_video: bool,
+    pub duration_secs: u64,
 }
 
 impl PluginEvent {
@@ -69,6 +75,30 @@ impl PluginEvent {
             ts: msg.ts,
             outgoing: msg.is_outgoing,
             is_reply: msg.reply_to_id.is_some(),
+            ..Default::default()
+        }
+    }
+
+    /// Build a `call` lifecycle event (`incoming`, `accepted`, `ended`, `missed`).
+    pub fn call(
+        state: &str,
+        call_id: &str,
+        peer_id: &str,
+        peer_name: &str,
+        is_video: bool,
+        duration_secs: u64,
+    ) -> Self {
+        Self {
+            kind: "call".into(),
+            thread_id: peer_id.to_string(),
+            thread_name: peer_name.to_string(),
+            sender: peer_id.to_string(),
+            call_state: state.to_string(),
+            call_id: call_id.to_string(),
+            peer_id: peer_id.to_string(),
+            peer_name: peer_name.to_string(),
+            is_video,
+            duration_secs,
             ..Default::default()
         }
     }
@@ -90,6 +120,15 @@ impl PluginEvent {
         m.insert("is_reply".into(), Dynamic::from(self.is_reply));
         m.insert("command".into(), Dynamic::from(self.command.clone()));
         m.insert("args".into(), Dynamic::from(self.args.clone()));
+        m.insert("call_state".into(), Dynamic::from(self.call_state.clone()));
+        m.insert("call_id".into(), Dynamic::from(self.call_id.clone()));
+        m.insert("peer_id".into(), Dynamic::from(self.peer_id.clone()));
+        m.insert("peer_name".into(), Dynamic::from(self.peer_name.clone()));
+        m.insert("is_video".into(), Dynamic::from(self.is_video));
+        m.insert(
+            "duration_secs".into(),
+            Dynamic::from(self.duration_secs as i64),
+        );
         m
     }
 
@@ -107,6 +146,12 @@ impl PluginEvent {
             "is_reply": self.is_reply,
             "command": self.command,
             "args": self.args,
+            "call_state": self.call_state,
+            "call_id": self.call_id,
+            "peer_id": self.peer_id,
+            "peer_name": self.peer_name,
+            "is_video": self.is_video,
+            "duration_secs": self.duration_secs,
         })
         .to_string()
     }
@@ -123,7 +168,8 @@ pub enum SendHookResult {
 /// translated into `WorkerCmd`s, so all traffic still uses the standard path.
 #[derive(Debug, Clone, Default)]
 pub struct PluginAction {
-    /// `send`, `sticker`, `reply`, `react`, or `suppress_notify`.
+    /// `send`, `sticker`, `reply`, `react`, `suppress_notify`,
+    /// `reject_call`, `send_busy_reply`, or `suppress_call_ring`.
     pub kind: String,
     pub thread_id: String,
     pub text: String,
@@ -600,6 +646,63 @@ fn build_engine(
                 if a.len() < MAX_ACTIONS_PER_RUN {
                     a.push(PluginAction {
                         kind: "suppress_notify".into(),
+                        ..Default::default()
+                    });
+                    return true;
+                }
+            }
+            false
+        });
+    }
+    {
+        let actions = actions.clone();
+        engine.register_fn("reject_call", move |call_id: &str| -> bool {
+            let call_id = call_id.trim();
+            if call_id.is_empty() {
+                return false;
+            }
+            if let Ok(mut a) = actions.lock() {
+                if a.len() < MAX_ACTIONS_PER_RUN {
+                    a.push(PluginAction {
+                        kind: "reject_call".into(),
+                        thread_id: call_id.to_string(),
+                        ..Default::default()
+                    });
+                    return true;
+                }
+            }
+            false
+        });
+    }
+    {
+        let actions = actions.clone();
+        engine.register_fn("send_busy_reply", move |peer_id: &str, text: &str| -> bool {
+            let peer_id = peer_id.trim();
+            let text = text.trim();
+            if peer_id.is_empty() || text.is_empty() {
+                return false;
+            }
+            if let Ok(mut a) = actions.lock() {
+                if a.len() < MAX_ACTIONS_PER_RUN {
+                    a.push(PluginAction {
+                        kind: "send_busy_reply".into(),
+                        thread_id: peer_id.to_string(),
+                        text: text.chars().take(2000).collect(),
+                        ..Default::default()
+                    });
+                    return true;
+                }
+            }
+            false
+        });
+    }
+    {
+        let actions = actions.clone();
+        engine.register_fn("suppress_call_ring", move || -> bool {
+            if let Ok(mut a) = actions.lock() {
+                if a.len() < MAX_ACTIONS_PER_RUN {
+                    a.push(PluginAction {
+                        kind: "suppress_call_ring".into(),
                         ..Default::default()
                     });
                     return true;
@@ -1204,7 +1307,11 @@ impl PluginBus {
         let mut targets: Vec<RunTarget> = match self.plugins.lock() {
             Ok(ps) => ps
                 .iter()
-                .filter(|p| p.enabled && !p.error_disabled)
+                .filter(|p| {
+                    p.enabled
+                        && !p.error_disabled
+                        && (ev.kind != "call" || p.permissions.contains(&PluginPermission::Calls))
+                })
                 .map(|p| RunTarget {
                     path: p.path.clone(),
                     name: p.name.clone(),
@@ -1316,7 +1423,12 @@ impl PluginBus {
             match self.native_plugins.lock() {
                 Ok(ns) => ns
                     .iter()
-                    .filter(|n| n.enabled && !n.error_disabled)
+                    .filter(|n| {
+                        n.enabled
+                            && !n.error_disabled
+                            && (ev.kind != "call"
+                                || n.permissions.contains(&PluginPermission::Calls))
+                    })
                     .filter_map(|n| {
                         n.runtime()
                             .map(|rt| (n.name.clone(), n.manifest_path.clone(), rt))
@@ -1843,4 +1955,27 @@ pub fn emit_message(thread: &Thread, msg: &ChatMessage) {
     if let Some(b) = bus() {
         b.emit(&PluginEvent::message(thread, msg));
     }
+}
+
+/// Convenience receiver hook for VoIP call lifecycle transitions.
+pub fn emit_call(
+    state: &str,
+    call_id: &str,
+    peer_id: &str,
+    peer_name: &str,
+    is_video: bool,
+    duration_secs: u64,
+) -> Vec<PluginAction> {
+    if let Some(b) = bus() {
+        b.emit(&PluginEvent::call(
+            state,
+            call_id,
+            peer_id,
+            peer_name,
+            is_video,
+            duration_secs,
+        ));
+        return b.drain_actions();
+    }
+    Vec::new()
 }

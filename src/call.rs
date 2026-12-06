@@ -2220,6 +2220,49 @@ enum CallEngineCmd {
     ControlEvent(Value),
 }
 
+fn handle_call_plugin_actions(
+    actions: Vec<crate::plugins::PluginAction>,
+    call_id: i64,
+    is_group: bool,
+    cmd_tx: &mpsc::UnboundedSender<CallEngineCmd>,
+) -> bool {
+    let call_id_str = call_id.to_string();
+    let mut suppress_ring = false;
+    let mut auto_reject = false;
+    for action in actions {
+        match action.kind.as_str() {
+            "reject_call" => {
+                if action.thread_id.is_empty() || action.thread_id == call_id_str {
+                    auto_reject = true;
+                    suppress_ring = true;
+                }
+            }
+            "suppress_call_ring" => {
+                suppress_ring = true;
+            }
+            "send_busy_reply" | "send" => {
+                if !action.thread_id.is_empty() && !action.text.is_empty() {
+                    crate::gui::worker::send_worker_cmd(
+                        crate::gui::worker::WorkerCmd::SendPluginMessage {
+                            to_id: action.thread_id,
+                            text: action.text,
+                            is_group,
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    if auto_reject {
+        let _ = cmd_tx.send(CallEngineCmd::AnswerCall {
+            accept: false,
+            cam_start_off: true,
+        });
+    }
+    suppress_ring
+}
+
 pub struct CallBridge {
     cmd_tx: mpsc::UnboundedSender<CallEngineCmd>,
 }
@@ -2976,6 +3019,7 @@ impl CallBridge {
                         let active_clone = active_call.clone();
                         let gui_tx_clone = gui_tx.clone();
                         let ctx_clone = egui_ctx.clone();
+                        let cmd_tx_answer = cmd_tx_inner.clone();
                         tokio::spawn(async move {
                             if accept {
                                 // Passive ringing: probe + 407 chỉ chạy KHI user bấm Nghe
@@ -3241,15 +3285,34 @@ impl CallBridge {
                                         "🟢 Đang trong cuộc gọi với {}",
                                         st.partner_name
                                     )));
+                                    let cid = st.call_id;
+                                    let peer_id = st.thread_id.clone();
+                                    let peer_name = st.partner_name.clone();
+                                    let is_vid = st.is_video;
+                                    let is_grp = st.is_group;
+                                    drop(guard);
+                                    let actions = crate::plugins::emit_call(
+                                        "accepted",
+                                        &cid.to_string(),
+                                        &peer_id,
+                                        &peer_name,
+                                        is_vid,
+                                        0,
+                                    );
+                                    handle_call_plugin_actions(actions, cid, is_grp, &cmd_tx_answer);
                                 } else {
                                     let partner_id = st.thread_id.clone();
+                                    let peer_name = st.partner_name.clone();
                                     let was_video = st.is_video;
+                                    let cid = st.call_id;
+                                    let is_grp = st.is_group;
                                     *guard = None;
+                                    drop(guard);
                                     let _ = gui_tx_clone
                                         .send(GuiEvent::CallStateChanged("free".into()));
                                     let _ = gui_tx_clone.send(GuiEvent::MessageSent {
                                         client_message_id: String::new(),
-                                        thread_id: partner_id,
+                                        thread_id: partner_id.clone(),
                                         text: if was_video {
                                             "📹 Cuộc gọi video đến (Đã từ chối)".into()
                                         } else {
@@ -3257,6 +3320,15 @@ impl CallBridge {
                                         },
                                         msg_id: format!("call_{}", crate::login::unix_now()),
                                     });
+                                    let actions = crate::plugins::emit_call(
+                                        "ended",
+                                        &cid.to_string(),
+                                        &partner_id,
+                                        &peer_name,
+                                        was_video,
+                                        0,
+                                    );
+                                    handle_call_plugin_actions(actions, cid, is_grp, &cmd_tx_answer);
                                 }
                                 drop(guard);
                                 ctx_clone.request_repaint();
@@ -3592,6 +3664,27 @@ impl CallBridge {
                             }
                             let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
                             egui_ctx.request_repaint();
+                            {
+                                let call_state = if !is_caller && !is_connected {
+                                    "missed"
+                                } else {
+                                    "ended"
+                                };
+                                let actions = crate::plugins::emit_call(
+                                    call_state,
+                                    &call_id.to_string(),
+                                    &thread_id,
+                                    &st.partner_name,
+                                    st.is_video,
+                                    duration_sec,
+                                );
+                                handle_call_plugin_actions(
+                                    actions,
+                                    call_id,
+                                    is_group,
+                                    &cmd_tx_inner,
+                                );
+                            }
 
                             tokio::spawn(async move {
                                 if is_group {
@@ -3930,6 +4023,8 @@ impl CallBridge {
                                 }
 
                                 if eff_status == 0 {
+                                    let mut accepted_info: Option<(i64, String, String, bool, bool)> =
+                                        None;
                                     if let Some(st) = guard.as_mut() {
                                         // If an extra leg answered first before primary connected, promote it to primary!
                                         if let Some(idx) = extra_leg_idx {
@@ -4172,12 +4267,38 @@ impl CallBridge {
                                                 }
                                             });
                                         }
+                                        accepted_info = Some((
+                                            st.call_id,
+                                            st.thread_id.clone(),
+                                            st.partner_name.clone(),
+                                            st.is_video,
+                                            st.is_group,
+                                        ));
                                     }
                                     let _ =
                                         gui_tx.send(GuiEvent::CallStateChanged("connected".into()));
                                     let _ = gui_tx.send(GuiEvent::StatusUpdate(
                                         "🟢 Người nhận đã bắt máy — Đang trong cuộc gọi".into(),
                                     ));
+                                    drop(guard);
+                                    if let Some((cid, peer_id, peer_name, is_vid, is_grp)) =
+                                        accepted_info
+                                    {
+                                        let actions = crate::plugins::emit_call(
+                                            "accepted",
+                                            &cid.to_string(),
+                                            &peer_id,
+                                            &peer_name,
+                                            is_vid,
+                                            0,
+                                        );
+                                        handle_call_plugin_actions(
+                                            actions,
+                                            cid,
+                                            is_grp,
+                                            &cmd_tx_inner,
+                                        );
+                                    }
                                 } else if status == 5
                                     && st_check.started_at.elapsed()
                                         < std::time::Duration::from_secs(8)
@@ -4293,13 +4414,33 @@ impl CallBridge {
                                 if call_state == 3 && st.is_caller && !st.is_connected {
                                     st.is_connected = true;
                                     st.started_at = std::time::Instant::now();
+                                    let cid = st.call_id;
+                                    let peer_id = st.thread_id.clone();
+                                    let peer_name = st.partner_name.clone();
+                                    let is_vid = st.is_video;
+                                    let is_grp = st.is_group;
+                                    drop(guard);
                                     let _ =
                                         gui_tx.send(GuiEvent::CallStateChanged("connected".into()));
                                     let _ = gui_tx.send(GuiEvent::StatusUpdate(format!(
                                         "🟢 Đang trong cuộc gọi nhóm {}",
-                                        st.partner_name
+                                        peer_name
                                     )));
                                     egui_ctx.request_repaint();
+                                    let actions = crate::plugins::emit_call(
+                                        "accepted",
+                                        &cid.to_string(),
+                                        &peer_id,
+                                        &peer_name,
+                                        is_vid,
+                                        0,
+                                    );
+                                    handle_call_plugin_actions(
+                                        actions,
+                                        cid,
+                                        is_grp,
+                                        &cmd_tx_inner,
+                                    );
                                 }
                             }
                             "end_call" | "cancel" | "group_end_call" | "group_cancel" => {
@@ -4394,6 +4535,25 @@ impl CallBridge {
                                         text: label,
                                         msg_id: format!("call_{}", crate::login::unix_now()),
                                     });
+                                    let call_state = if !st.is_caller && !st.is_connected {
+                                        "missed"
+                                    } else {
+                                        "ended"
+                                    };
+                                    let actions = crate::plugins::emit_call(
+                                        call_state,
+                                        &st.call_id.to_string(),
+                                        &st.thread_id,
+                                        &st.partner_name,
+                                        st.is_video,
+                                        duration_sec,
+                                    );
+                                    handle_call_plugin_actions(
+                                        actions,
+                                        st.call_id,
+                                        st.is_group,
+                                        &cmd_tx_inner,
+                                    );
                                 }
                                 let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
                                 let _ = gui_tx.send(GuiEvent::StatusUpdate(
@@ -4634,14 +4794,33 @@ impl CallBridge {
 
                                 // Show incoming call window in GUI immediately (before 280ms UDP probe)
                                 if !is_upgrade {
-                                    let _ = gui_tx_clone.send(GuiEvent::IncomingCall {
-                                        call_id,
-                                        caller_id: effective_thread_id.clone(),
-                                        caller_name: caller_name.clone(),
+                                    let actions = crate::plugins::emit_call(
+                                        "incoming",
+                                        &call_id.to_string(),
+                                        &effective_thread_id,
+                                        &caller_name,
                                         is_video,
+                                        0,
+                                    );
+                                    let suppress_ring = handle_call_plugin_actions(
+                                        actions,
+                                        call_id,
                                         is_group,
-                                    });
-                                    ctx_clone.request_repaint();
+                                        &cmd_tx_inner,
+                                    );
+                                    if suppress_ring {
+                                        let _ = gui_tx_clone
+                                            .send(GuiEvent::SuppressCallRing { call_id });
+                                    } else {
+                                        let _ = gui_tx_clone.send(GuiEvent::IncomingCall {
+                                            call_id,
+                                            caller_id: effective_thread_id.clone(),
+                                            caller_name: caller_name.clone(),
+                                            is_video,
+                                            is_group,
+                                        });
+                                        ctx_clone.request_repaint();
+                                    }
                                 }
 
                                 // Tự dismiss chuông sau 60s nếu không ai bấm gì và không
@@ -4650,6 +4829,7 @@ impl CallBridge {
                                     let active_timeout = active_call.clone();
                                     let gui_tx_timeout = gui_tx.clone();
                                     let ctx_timeout = egui_ctx.clone();
+                                    let cmd_tx_timeout = cmd_tx_inner.clone();
                                     tokio::spawn(async move {
                                         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                                         let mut g = active_timeout.lock().await;
@@ -4659,7 +4839,12 @@ impl CallBridge {
                                                 && !st.is_caller
                                                 && !st.ringing_sent
                                             {
+                                                let peer_id = st.thread_id.clone();
+                                                let peer_name = st.partner_name.clone();
+                                                let is_vid = st.is_video;
+                                                let is_grp = st.is_group;
                                                 *g = None;
+                                                drop(g);
                                                 let _ = gui_tx_timeout.send(
                                                     GuiEvent::CallStateChanged("free".into()),
                                                 );
@@ -4669,6 +4854,20 @@ impl CallBridge {
                                                     ),
                                                 );
                                                 ctx_timeout.request_repaint();
+                                                let actions = crate::plugins::emit_call(
+                                                    "missed",
+                                                    &call_id.to_string(),
+                                                    &peer_id,
+                                                    &peer_name,
+                                                    is_vid,
+                                                    0,
+                                                );
+                                                handle_call_plugin_actions(
+                                                    actions,
+                                                    call_id,
+                                                    is_grp,
+                                                    &cmd_tx_timeout,
+                                                );
                                             }
                                         }
                                     });

@@ -740,6 +740,49 @@ unsafe extern "C" fn host_dispatch_action(
             thread_id: thread_id.to_string(),
             ..Default::default()
         },
+        "reject_call" => {
+            let call_id = val
+                .get("call_id")
+                .or_else(|| val.get("thread_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if call_id.is_empty() {
+                return CTDOZ_ABI_ERR_INVALID;
+            }
+            PluginAction {
+                kind: "reject_call".to_string(),
+                thread_id: call_id.to_string(),
+                ..Default::default()
+            }
+        }
+        "send_busy_reply" => {
+            let peer_id = val
+                .get("peer_id")
+                .or_else(|| val.get("thread_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let text = val
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if peer_id.is_empty() || text.is_empty() {
+                return CTDOZ_ABI_ERR_INVALID;
+            }
+            PluginAction {
+                kind: "send_busy_reply".to_string(),
+                thread_id: peer_id.to_string(),
+                text: text.chars().take(2000).collect(),
+                ..Default::default()
+            }
+        }
+        "suppress_call_ring" => PluginAction {
+            kind: "suppress_call_ring".to_string(),
+            thread_id: thread_id.to_string(),
+            ..Default::default()
+        },
         _ => return CTDOZ_ABI_ERR_INVALID,
     };
 

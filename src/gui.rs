@@ -870,6 +870,9 @@ pub enum GuiEvent {
         is_video: bool,
         is_group: bool,
     },
+    SuppressCallRing {
+        call_id: i64,
+    },
     CallRejected {
         code: i64,
         reason: String,
@@ -5780,6 +5783,13 @@ impl ZaloGuiApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
                         egui::UserAttentionType::Critical,
                     ));
+                }
+                GuiEvent::SuppressCallRing { call_id: _ } => {
+                    if let Some(ref call) = self.active_call {
+                        if call.is_incoming_ringing {
+                            self.active_call = None;
+                        }
+                    }
                 }
                 GuiEvent::CallRejected { code, reason } => {
                     self.status_msg = format!("⚠️ Từ chối cuộc gọi (mã {code}): {reason}");

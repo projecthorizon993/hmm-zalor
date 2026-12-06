@@ -450,3 +450,52 @@ fn on_command(ev) {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn call_hook_auto_rejects_and_sends_busy_reply() {
+    let dir = sandbox();
+    fs::write(
+        dir.join("caller_guard.rhai"),
+        r#"# @plugin name=caller_guard permissions=calls,messages
+fn on_call(ev) {
+    if ev["call_state"] == "incoming" {
+        reject_call(ev["call_id"]);
+        send_busy_reply(ev["peer_id"], "Busy right now");
+        suppress_call_ring();
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("msg_only.rhai"),
+        r#"# @plugin name=msg_only permissions=messages
+fn on_call(ev) {
+    send_text(ev["peer_id"], "should-not-run");
+}
+"#,
+    )
+    .unwrap();
+
+    let bus = PluginBus::new(dir.clone(), String::new());
+    bus.load_all();
+
+    bus.emit(&PluginEvent::call(
+        "incoming",
+        "call-42",
+        "u100",
+        "Alice",
+        true,
+        0,
+    ));
+    let actions = bus.drain_actions();
+    assert_eq!(actions.len(), 3);
+    assert_eq!(actions[0].kind, "reject_call");
+    assert_eq!(actions[0].thread_id, "call-42");
+    assert_eq!(actions[1].kind, "send_busy_reply");
+    assert_eq!(actions[1].thread_id, "u100");
+    assert_eq!(actions[1].text, "Busy right now");
+    assert_eq!(actions[2].kind, "suppress_call_ring");
+
+    let _ = fs::remove_dir_all(&dir);
+}
