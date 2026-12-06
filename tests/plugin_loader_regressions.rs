@@ -510,3 +510,82 @@ fn on_call(ev) {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ui_contributions_require_ui_permission_and_dispatch_click() {
+    let dir = sandbox();
+    fs::write(
+        dir.join("ui_plugin.rhai"),
+        r#"# @plugin name=ui_plugin permissions=ui,messages
+fn on_load() {
+    register_ui(#{
+        badges: [#{ target: "thread", target_id: "t1", text: "VIP", color: "#2563EB" }],
+        quick_actions: [#{ id: "summarize", label: "Tom tat", tooltip: "Tom tat thread" }],
+        settings: [#{ key: "lang", label: "Ngon ngu", kind: "text", default: "vi" }],
+        theme_override: #{ primary_hex: "#1D4ED8", accent_hex: "#10B981" }
+    });
+    set_banner("b1", "Thong bao UI", "info");
+}
+fn on_ui_action(ev) {
+    if ev["action_id"] == "summarize" {
+        send_text(ev["thread_id"], `summary:${ev["thread_id"]}`);
+        show_toast("Da tom tat");
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("no_ui_perm.rhai"),
+        r#"# @plugin name=no_ui_perm permissions=messages
+fn on_load() {
+    register_ui(#{
+        badges: [#{ target: "thread", target_id: "t1", text: "IGNORED" }],
+        quick_actions: [#{ id: "blocked", label: "Blocked" }]
+    });
+    set_banner("b2", "Ignored banner", "warn");
+}
+"#,
+    )
+    .unwrap();
+
+    let bus = PluginBus::new(dir.clone(), String::new());
+    bus.load_all();
+
+    let ui = bus.ui_snapshot();
+    assert_eq!(ui.badges.len(), 1);
+    assert_eq!(ui.badges[0].plugin_name, "ui_plugin");
+    assert_eq!(ui.badges[0].text, "VIP");
+    assert_eq!(ui.quick_actions.len(), 1);
+    assert_eq!(ui.quick_actions[0].id, "summarize");
+    assert_eq!(ui.banners.len(), 1);
+    assert_eq!(ui.banners[0].id, "b1");
+    assert_eq!(ui.settings_schemas.len(), 1);
+    assert_eq!(ui.settings_schemas[0].fields[0].key, "lang");
+    assert_eq!(
+        ui.theme_override.as_ref().map(|t| t.primary_hex.as_str()),
+        Some("#1D4ED8")
+    );
+
+    bus.emit_ui_action("ui_plugin", "summarize", "t1");
+    let actions = bus.drain_actions();
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0].kind, "send");
+    assert_eq!(actions[0].thread_id, "t1");
+    assert_eq!(actions[0].text, "summary:t1");
+    assert_eq!(actions[1].kind, "toast");
+    assert_eq!(actions[1].text, "Da tom tat");
+
+    bus.set_plugin_enabled("ui_plugin", false).unwrap();
+    let ui_disabled = bus.ui_snapshot();
+    assert!(ui_disabled.badges.is_empty());
+    assert!(ui_disabled.quick_actions.is_empty());
+    assert!(ui_disabled.banners.is_empty());
+
+    bus.set_plugin_enabled("ui_plugin", true).unwrap();
+    let ui_reenabled = bus.ui_snapshot();
+    assert_eq!(ui_reenabled.badges.len(), 1);
+    assert_eq!(ui_reenabled.quick_actions.len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}

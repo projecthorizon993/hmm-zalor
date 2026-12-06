@@ -257,6 +257,9 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_chat_workspace(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let plugin_ui = crate::plugins::bus()
+            .map(|b| b.ui_snapshot())
+            .unwrap_or_default();
         // Responsive breakpoints based on live viewport width
         let screen_rect = ctx.screen_rect();
         let screen_w = screen_rect.width();
@@ -1935,6 +1938,18 @@ impl ZaloGuiApp {
                                 let react_n =
                                     self.reaction_unread_counts.get(&t.id).copied().unwrap_or(0);
                                 let has_draft = self.draft_threads.contains(&t.id);
+                                let thread_plugin_badges: Vec<&crate::plugins::PluginBadge> =
+                                    plugin_ui
+                                        .badges
+                                        .iter()
+                                        .filter(|b| {
+                                            b.target == "thread"
+                                                && (b.target_id == t.id
+                                                    || b.target_id == "*"
+                                                    || b.target_id.is_empty())
+                                        })
+                                        .take(2)
+                                        .collect();
                                 let badge_w = if unread_n > 0 {
                                     if unread_n >= 10 { 26.0 } else { 20.0 }
                                 } else {
@@ -1946,9 +1961,28 @@ impl ZaloGuiApp {
                                     0.0
                                 };
                                 let draft_w = if has_draft { 48.0 } else { 0.0 };
-                                let avail_snip_w =
-                                    (row_rect.right() - text_left - badge_w - react_w - draft_w - 14.0)
-                                        .max(24.0);
+                                let mut plugin_badge_layouts = Vec::new();
+                                let mut plugin_badges_w = 0.0_f32;
+                                for pb in thread_plugin_badges {
+                                    let pb_col = crate::gui::theme::parse_hex_color(&pb.color)
+                                        .unwrap_or(pal.primary);
+                                    let galley = ui.painter().layout_no_wrap(
+                                        pb.text.clone(),
+                                        FontId::proportional(10.0),
+                                        pb_col,
+                                    );
+                                    let pill_w = galley.size().x + 10.0;
+                                    plugin_badges_w += pill_w + 4.0;
+                                    plugin_badge_layouts.push((galley, pb_col, pill_w));
+                                }
+                                let avail_snip_w = (row_rect.right()
+                                    - text_left
+                                    - badge_w
+                                    - react_w
+                                    - draft_w
+                                    - plugin_badges_w
+                                    - 14.0)
+                                    .max(24.0);
                                 let snip_font = FontId::proportional(12.5);
                                 let snippet = fit_text_to_width(ui, &raw_preview, &snip_font, avail_snip_w);
                                 let snip_clip = Rect::from_min_max(
@@ -1969,6 +2003,36 @@ impl ZaloGuiApp {
                                     },
                                 );
                                 // Badge "nháp" sits on row 2 left of unread/reaction badges so it never collides with `t.time`.
+                                if !plugin_badge_layouts.is_empty() {
+                                    let mut right_x = row_rect.right()
+                                        - 8.0
+                                        - badge_w
+                                        - react_w
+                                        - draft_w
+                                        - if badge_w + react_w + draft_w > 0.0 { 4.0 } else { 0.0 };
+                                    for (galley, pb_col, pill_w) in plugin_badge_layouts.into_iter().rev() {
+                                        let pill_rect = Rect::from_min_size(
+                                            Pos2::new(right_x - pill_w, row_rect.top() + 33.0),
+                                            Vec2::new(pill_w, 16.0),
+                                        );
+                                        ui.painter().rect_filled(
+                                            pill_rect,
+                                            Rounding::same(4.0),
+                                            pal.soft_tint(pb_col),
+                                        );
+                                        ui.painter().rect_stroke(
+                                            pill_rect,
+                                            Rounding::same(4.0),
+                                            Stroke::new(0.8_f32, pal.soft_stroke(pb_col)),
+                                        );
+                                        let text_pos = Pos2::new(
+                                            pill_rect.left() + 5.0,
+                                            pill_rect.center().y - galley.size().y * 0.5,
+                                        );
+                                        ui.painter().galley(text_pos, galley, pb_col);
+                                        right_x -= pill_w + 4.0;
+                                    }
+                                }
                                 if has_draft {
                                     let right_pills_off = badge_w + react_w + if badge_w + react_w > 0.0 { 4.0 } else { 0.0 };
                                     let galley = ui.painter().layout_no_wrap(
@@ -6717,6 +6781,36 @@ impl ZaloGuiApp {
                         }
                     }
 
+                    for banner in &plugin_ui.banners {
+                        let banner_col = match banner.level.as_str() {
+                            "warn" => pal.warning,
+                            "error" => pal.danger_text,
+                            "success" => pal.accent_online,
+                            _ => pal.primary,
+                        };
+                        egui::Frame::none()
+                            .fill(pal.soft_tint(banner_col))
+                            .stroke(Stroke::new(1.0_f32, pal.soft_stroke(banner_col)))
+                            .inner_margin(Margin::symmetric(14.0, 6.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(&banner.text)
+                                            .size(12.0)
+                                            .color(banner_col)
+                                            .strong(),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(&banner.plugin_name)
+                                                .size(10.5)
+                                                .color(pal.text_muted),
+                                        );
+                                    });
+                                });
+                            });
+                    }
+
                     if self.filter_starred_only {
                         egui::Frame::none()
                             .fill(pal.soft_tint(pal.warning))
@@ -7492,6 +7586,7 @@ impl ZaloGuiApp {
                                                             enabled: self.settings.render_markdown,
                                                             zalo_bold: self.settings.zalo_single_star_bold,
                                                         },
+                                                        &plugin_ui.badges,
                                                     ) {
                                                         pending_action = Some((idx, action));
                                                     }
@@ -9074,6 +9169,42 @@ impl ZaloGuiApp {
                                     .clicked()
                                 {
                                     self.schedule_modal_open = !self.schedule_modal_open;
+                                }
+
+                                for qa in &plugin_ui.quick_actions {
+                                    let qa_btn = egui::Button::new(
+                                        RichText::new(&qa.label)
+                                            .size(11.5)
+                                            .color(pal.primary_hover),
+                                    )
+                                    .fill(pal.soft_tint(pal.primary))
+                                    .stroke(Stroke::new(0.8_f32, pal.soft_stroke(pal.primary)))
+                                    .rounding(Rounding::same(6.0))
+                                    .min_size(Vec2::new(0.0, 26.0));
+                                    let mut qa_resp = ui
+                                        .add(qa_btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                    if !qa.tooltip.is_empty() {
+                                        qa_resp = qa_resp.on_hover_text(&qa.tooltip);
+                                    }
+                                    if qa_resp.clicked() {
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::RunPluginUiAction {
+                                                plugin_name: qa.plugin_name.clone(),
+                                                action_id: qa.id.clone(),
+                                                thread_id: thread_id.clone(),
+                                            });
+                                        } else if let Some(bus) = crate::plugins::bus().cloned() {
+                                            let pname = qa.plugin_name.clone();
+                                            let aid = qa.id.clone();
+                                            let tid = thread_id.clone();
+                                            let ctx_c = ctx.clone();
+                                            std::thread::spawn(move || {
+                                                bus.emit_ui_action(&pname, &aid, &tid);
+                                                ctx_c.request_repaint();
+                                            });
+                                        }
+                                    }
                                 }
                             });
 

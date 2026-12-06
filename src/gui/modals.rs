@@ -5481,6 +5481,7 @@ impl ZaloGuiApp {
         let mut reload_requested = false;
         let mut open_dir_requested: Option<std::path::PathBuf> = None;
         let mut toggle_plugin: Option<(String, bool)> = None;
+        let mut save_settings_req: Option<(String, Vec<(String, String)>)> = None;
 
         egui::Window::new("plugins_window_modal")
             .order(egui::Order::Foreground)
@@ -5523,6 +5524,7 @@ impl ZaloGuiApp {
                 }
 
                 let bus_opt = crate::plugins::bus();
+                let ui_snap = bus_opt.map(|b| b.ui_snapshot()).unwrap_or_default();
 
                 // Top header bar
                 ui.horizontal(|ui| {
@@ -5955,13 +5957,138 @@ impl ZaloGuiApp {
                                                 .color(pal.text_primary)
                                                 .strong(),
                                         );
-                                        ui.label(
-                                            RichText::new(
-                                                "Biểu mẫu cấu hình cho plugin sẽ được hiển thị tại đây.",
-                                            )
-                                            .size(12.0)
-                                            .color(pal.text_muted),
-                                        );
+                                        ui.add_space(4.0);
+                                        let schema_opt = ui_snap
+                                            .settings_schemas
+                                            .iter()
+                                            .find(|s| s.plugin_name == sel.name);
+                                        if let Some(schema) = schema_opt {
+                                            if !self.plugin_setting_loaded.contains(&sel.name) {
+                                                self.plugin_setting_loaded.insert(sel.name.clone());
+                                                if let Some(bus) = bus_opt.cloned() {
+                                                    let pname = sel.name.clone();
+                                                    let keys: Vec<String> = schema
+                                                        .fields
+                                                        .iter()
+                                                        .map(|f| f.key.clone())
+                                                        .collect();
+                                                    let tx = self.event_tx.clone();
+                                                    let ctx_c = ctx.clone();
+                                                    std::thread::spawn(move || {
+                                                        let mut values =
+                                                            std::collections::HashMap::new();
+                                                        for k in keys {
+                                                            let v = bus.get_plugin_setting(&pname, &k);
+                                                            if !v.is_empty() {
+                                                                values.insert(k, v);
+                                                            }
+                                                        }
+                                                        let _ = tx.send(
+                                                            GuiEvent::PluginSettingsLoaded {
+                                                                plugin_name: pname,
+                                                                values,
+                                                            },
+                                                        );
+                                                        ctx_c.request_repaint();
+                                                    });
+                                                }
+                                            }
+                                            for field in &schema.fields {
+                                                let draft_key =
+                                                    (sel.name.clone(), field.key.clone());
+                                                let val_ref = self
+                                                    .plugin_setting_drafts
+                                                    .entry(draft_key)
+                                                    .or_insert_with(|| field.default_value.clone());
+                                                match field.kind.as_str() {
+                                                    "bool" => {
+                                                        let mut checked = matches!(
+                                                            val_ref.trim().to_ascii_lowercase().as_str(),
+                                                            "true" | "1" | "yes"
+                                                        );
+                                                        if ui
+                                                            .checkbox(&mut checked, &field.label)
+                                                            .changed()
+                                                        {
+                                                            *val_ref = if checked {
+                                                                "true".to_string()
+                                                            } else {
+                                                                "false".to_string()
+                                                            };
+                                                        }
+                                                    }
+                                                    "select" if !field.options.is_empty() => {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new(&field.label)
+                                                                    .size(12.0)
+                                                                    .color(pal.text_secondary),
+                                                            );
+                                                            egui::ComboBox::from_id_salt((
+                                                                "plugin_setting_select",
+                                                                &sel.name,
+                                                                &field.key,
+                                                            ))
+                                                            .selected_text(val_ref.as_str())
+                                                            .show_ui(ui, |ui| {
+                                                                for opt in &field.options {
+                                                                    ui.selectable_value(
+                                                                        val_ref,
+                                                                        opt.clone(),
+                                                                        opt,
+                                                                    );
+                                                                }
+                                                            });
+                                                        });
+                                                    }
+                                                    _ => {
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new(&field.label)
+                                                                    .size(12.0)
+                                                                    .color(pal.text_secondary),
+                                                            );
+                                                            ui.add(
+                                                                egui::TextEdit::singleline(val_ref)
+                                                                    .desired_width(200.0),
+                                                            );
+                                                        });
+                                                    }
+                                                }
+                                                ui.add_space(4.0);
+                                            }
+                                            ui.add_space(4.0);
+                                            if ui
+                                                .add(settings_btn_primary(pal, "Lưu cấu hình"))
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                let pairs: Vec<(String, String)> = schema
+                                                    .fields
+                                                    .iter()
+                                                    .map(|f| {
+                                                        let v = self
+                                                            .plugin_setting_drafts
+                                                            .get(&(sel.name.clone(), f.key.clone()))
+                                                            .cloned()
+                                                            .unwrap_or_else(|| {
+                                                                f.default_value.clone()
+                                                            });
+                                                        (f.key.clone(), v)
+                                                    })
+                                                    .collect();
+                                                save_settings_req =
+                                                    Some((sel.name.clone(), pairs));
+                                            }
+                                        } else {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Plugin này chưa khai báo biểu mẫu cấu hình.",
+                                                )
+                                                .size(12.0)
+                                                .color(pal.text_muted),
+                                            );
+                                        }
                                     } else {
                                         ui.label(
                                             RichText::new(
@@ -6019,6 +6146,7 @@ impl ZaloGuiApp {
             });
 
         if reload_requested {
+            self.plugin_setting_loaded.clear();
             if let Some(bus) = crate::plugins::bus().cloned() {
                 let tx = self.event_tx.clone();
                 let ctx = ctx.clone();
@@ -6032,6 +6160,7 @@ impl ZaloGuiApp {
             }
         }
         if let Some((name, enabled)) = toggle_plugin {
+            self.plugin_setting_loaded.remove(&name);
             if let Some(bus) = crate::plugins::bus().cloned() {
                 let tx = self.event_tx.clone();
                 let ctx = ctx.clone();
@@ -6045,6 +6174,27 @@ impl ZaloGuiApp {
                             }
                         }
                         Err(e) => format!("Không đổi được trạng thái plugin {name}: {e}"),
+                    };
+                    let _ = tx.send(GuiEvent::PluginToast(msg));
+                    ctx.request_repaint();
+                });
+            }
+        }
+        if let Some((pname, pairs)) = save_settings_req {
+            if let Some(bus) = crate::plugins::bus().cloned() {
+                let tx = self.event_tx.clone();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let mut all_ok = true;
+                    for (k, v) in pairs {
+                        if !bus.save_plugin_setting(&pname, &k, &v) {
+                            all_ok = false;
+                        }
+                    }
+                    let msg = if all_ok {
+                        format!("Đã lưu cấu hình plugin {pname}")
+                    } else {
+                        format!("Không lưu được một số cấu hình plugin {pname}")
                     };
                     let _ = tx.send(GuiEvent::PluginToast(msg));
                     ctx.request_repaint();

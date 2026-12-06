@@ -479,6 +479,11 @@ pub enum WorkerCmd {
         args: String,
         is_group: bool,
     },
+    RunPluginUiAction {
+        plugin_name: String,
+        action_id: String,
+        thread_id: String,
+    },
     SendQuote {
         to_id: String,
         text: String,
@@ -763,6 +768,7 @@ pub enum WorkerCmd {
 
 pub(super) static WORKER_TX: std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<WorkerCmd>> =
     std::sync::OnceLock::new();
+static PLUGIN_GUI_TX: std::sync::OnceLock<GuiTx> = std::sync::OnceLock::new();
 
 pub(crate) fn send_worker_cmd(cmd: WorkerCmd) {
     if let Some(tx) = WORKER_TX.get() {
@@ -839,6 +845,11 @@ fn dispatch_plugin_actions(
                 });
             }
             "suppress_call_ring" => {}
+            "toast" => {
+                if let Some(gtx) = PLUGIN_GUI_TX.get() {
+                    let _ = gtx.send(GuiEvent::PluginToast(action.text));
+                }
+            }
             "sticker" => {
                 let _ = tx.send(WorkerCmd::SendSticker {
                     to_id: action.thread_id,
@@ -1503,6 +1514,7 @@ pub(super) fn start_settings_writer(gui_tx: &GuiTx) {
 pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: egui::Context) {
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerCmd>();
     let _ = WORKER_TX.set(cmd_tx);
+    let _ = PLUGIN_GUI_TX.set(gui_tx.clone());
     #[cfg(windows)]
     start_settings_writer(&gui_tx);
 
@@ -4561,6 +4573,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         } => {
                             if let Some(bus) = crate::plugins::bus() {
                                 bus.run_command(&to_id, &cmd, &args, is_group);
+                                dispatch_plugin_actions(bus, &[]);
+                            }
+                            egui_ctx.request_repaint();
+                        }
+                        WorkerCmd::RunPluginUiAction {
+                            plugin_name,
+                            action_id,
+                            thread_id,
+                        } => {
+                            if let Some(bus) = crate::plugins::bus() {
+                                bus.emit_ui_action(&plugin_name, &action_id, &thread_id);
                                 dispatch_plugin_actions(bus, &[]);
                             }
                             egui_ctx.request_repaint();

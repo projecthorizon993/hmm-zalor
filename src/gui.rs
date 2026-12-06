@@ -1073,6 +1073,10 @@ pub enum GuiEvent {
     ForgotLockSignedOut,
     /// Toast notification emitted from background plugin management operations.
     PluginToast(String),
+    PluginSettingsLoaded {
+        plugin_name: String,
+        values: HashMap<String, String>,
+    },
 }
 
 /// Summary shown when phone sync ends. `phone_error` explains why the phone step
@@ -2146,6 +2150,8 @@ pub struct ZaloGuiApp {
     plugins_modal_open: bool,
     plugins_modal_search: String,
     plugins_modal_selected: Option<String>,
+    plugin_setting_drafts: HashMap<(String, String), String>,
+    plugin_setting_loaded: HashSet<String>,
     settings_tab: SettingsTab,
     storage_media_expanded: bool,
     notification_authorization: crate::native_notifications::AuthorizationState,
@@ -2598,6 +2604,8 @@ impl ZaloGuiApp {
             plugins_modal_open: false,
             plugins_modal_search: String::new(),
             plugins_modal_selected: None,
+            plugin_setting_drafts: HashMap::new(),
+            plugin_setting_loaded: HashSet::new(),
             settings_tab: SettingsTab::General,
             storage_media_expanded: false,
             notification_authorization: Default::default(),
@@ -3326,7 +3334,17 @@ impl ZaloGuiApp {
     }
 
     fn palette(&self) -> ThemePalette {
-        self.cached_palette
+        let mut pal = self.cached_palette;
+        if let Some(bus) = crate::plugins::bus() {
+            if let Some(ov) = bus.theme_override() {
+                let primary =
+                    (!ov.primary_hex.trim().is_empty()).then_some(ov.primary_hex.as_str());
+                let accent =
+                    (!ov.accent_hex.trim().is_empty()).then_some(ov.accent_hex.as_str());
+                pal.apply_custom_colors(primary, accent, None, None);
+            }
+        }
+        pal
     }
 
     pub(super) fn anim_value(
@@ -5807,6 +5825,16 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::PluginToast(msg) => {
                     self.show_toast(msg);
+                }
+                GuiEvent::PluginSettingsLoaded {
+                    plugin_name,
+                    values,
+                } => {
+                    for (k, v) in values {
+                        self.plugin_setting_drafts
+                            .entry((plugin_name.clone(), k))
+                            .or_insert(v);
+                    }
                 }
                 GuiEvent::GroupLeft {
                     group_id: _,

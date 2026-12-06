@@ -53,6 +53,7 @@ pub struct PluginEvent {
     pub is_reply: bool,
     pub command: String,
     pub args: String,
+    pub action_id: String,
     pub call_state: String,
     pub call_id: String,
     pub peer_id: String,
@@ -120,6 +121,7 @@ impl PluginEvent {
         m.insert("is_reply".into(), Dynamic::from(self.is_reply));
         m.insert("command".into(), Dynamic::from(self.command.clone()));
         m.insert("args".into(), Dynamic::from(self.args.clone()));
+        m.insert("action_id".into(), Dynamic::from(self.action_id.clone()));
         m.insert("call_state".into(), Dynamic::from(self.call_state.clone()));
         m.insert("call_id".into(), Dynamic::from(self.call_id.clone()));
         m.insert("peer_id".into(), Dynamic::from(self.peer_id.clone()));
@@ -146,6 +148,7 @@ impl PluginEvent {
             "is_reply": self.is_reply,
             "command": self.command,
             "args": self.args,
+            "action_id": self.action_id,
             "call_state": self.call_state,
             "call_id": self.call_id,
             "peer_id": self.peer_id,
@@ -194,6 +197,400 @@ pub struct PluginInfo {
     pub runs: u64,
     pub errors: u32,
     pub last_error: String,
+}
+
+/// Declarative badge contributed by a `ui`-permitted plugin onto a thread row or message bubble.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PluginBadge {
+    pub plugin_name: String,
+    /// `"thread"` or `"message"`.
+    pub target: String,
+    /// Specific thread_id/msg_id, or `"*"` / `""` for all.
+    pub target_id: String,
+    pub text: String,
+    /// Optional hex color (e.g. `"#2563EB"`).
+    pub color: String,
+}
+
+/// Declarative quick-action button contributed by a `ui`-permitted plugin to the composer toolbar.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PluginQuickAction {
+    pub plugin_name: String,
+    pub id: String,
+    pub label: String,
+    pub tooltip: String,
+}
+
+/// Top-of-chat banner contributed by a `ui`-permitted plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PluginBanner {
+    pub plugin_name: String,
+    pub id: String,
+    pub text: String,
+    /// `"info"`, `"warn"`, `"error"`, or `"success"`.
+    pub level: String,
+}
+
+/// One configurable field declared in a plugin's settings schema.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PluginSettingField {
+    pub key: String,
+    pub label: String,
+    /// `"text"`, `"bool"`, `"number"`, or `"select"`.
+    pub kind: String,
+    pub default_value: String,
+    pub options: Vec<String>,
+}
+
+/// Declarative settings form schema for one plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PluginSettingsSchema {
+    pub plugin_name: String,
+    pub fields: Vec<PluginSettingField>,
+}
+
+/// Optional accent/primary color override contributed by a `ui`-permitted plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PluginThemeOverride {
+    pub plugin_name: String,
+    pub primary_hex: String,
+    pub accent_hex: String,
+}
+
+/// Snapshot of all active declarative UI contributions across enabled `ui`-permitted plugins.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PluginUiSnapshot {
+    pub badges: Vec<PluginBadge>,
+    pub quick_actions: Vec<PluginQuickAction>,
+    pub banners: Vec<PluginBanner>,
+    pub settings_schemas: Vec<PluginSettingsSchema>,
+    pub theme_override: Option<PluginThemeOverride>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PluginUiManifest {
+    badges: Vec<PluginBadge>,
+    quick_actions: Vec<PluginQuickAction>,
+    settings_schema: Option<PluginSettingsSchema>,
+    theme_override: Option<PluginThemeOverride>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PluginUiRegistry {
+    manifests: HashMap<String, PluginUiManifest>,
+    banners: HashMap<(String, String), PluginBanner>,
+}
+
+impl PluginUiRegistry {
+    fn clear(&mut self) {
+        self.manifests.clear();
+        self.banners.clear();
+    }
+
+    fn remove_plugin(&mut self, plugin_name: &str) {
+        self.manifests.remove(plugin_name);
+        self.banners.retain(|(owner, _), _| owner != plugin_name);
+    }
+
+    fn apply_manifest_json(&mut self, plugin_name: &str, val: &serde_json::Value) {
+        let (manifest, banners) = parse_ui_manifest_json(plugin_name, val);
+        self.manifests.insert(plugin_name.to_string(), manifest);
+        for b in banners {
+            self.banners
+                .insert((plugin_name.to_string(), b.id.clone()), b);
+        }
+    }
+
+    fn set_banner(&mut self, plugin_name: &str, id: &str, text: &str, level: &str) -> bool {
+        let id = id.trim();
+        let text = text.trim();
+        if id.is_empty() || text.is_empty() {
+            return false;
+        }
+        let norm_level = match level.trim().to_ascii_lowercase().as_str() {
+            "warn" | "warning" => "warn",
+            "error" | "danger" => "error",
+            "success" | "ok" => "success",
+            _ => "info",
+        };
+        self.banners.insert(
+            (plugin_name.to_string(), id.to_string()),
+            PluginBanner {
+                plugin_name: plugin_name.to_string(),
+                id: id.to_string(),
+                text: text.chars().take(300).collect(),
+                level: norm_level.to_string(),
+            },
+        );
+        true
+    }
+
+    fn clear_banner(&mut self, plugin_name: &str, id: &str) -> bool {
+        let id = id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        self.banners
+            .remove(&(plugin_name.to_string(), id.to_string()))
+            .is_some()
+    }
+
+    fn snapshot(&self) -> PluginUiSnapshot {
+        let mut names: Vec<&String> = self.manifests.keys().collect();
+        names.sort();
+        let mut badges = Vec::new();
+        let mut quick_actions = Vec::new();
+        let mut settings_schemas = Vec::new();
+        let mut theme_override = None;
+        for name in names {
+            if let Some(m) = self.manifests.get(name) {
+                badges.extend(m.badges.iter().cloned());
+                quick_actions.extend(m.quick_actions.iter().cloned());
+                if let Some(ref schema) = m.settings_schema {
+                    if !schema.fields.is_empty() {
+                        settings_schemas.push(schema.clone());
+                    }
+                }
+                if theme_override.is_none() {
+                    theme_override = m.theme_override.clone();
+                }
+            }
+        }
+        let mut banners: Vec<PluginBanner> = self.banners.values().cloned().collect();
+        banners.sort_by(|a, b| a.plugin_name.cmp(&b.plugin_name).then(a.id.cmp(&b.id)));
+        PluginUiSnapshot {
+            badges,
+            quick_actions,
+            banners,
+            settings_schemas,
+            theme_override,
+        }
+    }
+}
+
+fn json_scalar_to_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn parse_ui_manifest_json(
+    plugin_name: &str,
+    val: &serde_json::Value,
+) -> (PluginUiManifest, Vec<PluginBanner>) {
+    let mut manifest = PluginUiManifest::default();
+    let mut banners = Vec::new();
+
+    if let Some(arr) = val.get("badges").and_then(|v| v.as_array()) {
+        for item in arr {
+            let text = item
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if text.is_empty() {
+                continue;
+            }
+            let target = match item
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or("thread")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "message" | "msg" => "message".to_string(),
+                _ => "thread".to_string(),
+            };
+            let target_id = item
+                .get("target_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("*")
+                .trim()
+                .to_string();
+            let color = item
+                .get("color")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            manifest.badges.push(PluginBadge {
+                plugin_name: plugin_name.to_string(),
+                target,
+                target_id,
+                text: text.chars().take(32).collect(),
+                color,
+            });
+        }
+    }
+
+    if let Some(arr) = val.get("quick_actions").and_then(|v| v.as_array()) {
+        for item in arr {
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let label = item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if id.is_empty() || label.is_empty() {
+                continue;
+            }
+            let tooltip = item
+                .get("tooltip")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            manifest.quick_actions.push(PluginQuickAction {
+                plugin_name: plugin_name.to_string(),
+                id,
+                label: label.chars().take(32).collect(),
+                tooltip,
+            });
+        }
+    }
+
+    if let Some(arr) = val.get("banners").and_then(|v| v.as_array()) {
+        for item in arr {
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let text = item
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if id.is_empty() || text.is_empty() {
+                continue;
+            }
+            let level = item
+                .get("level")
+                .and_then(|v| v.as_str())
+                .unwrap_or("info")
+                .trim()
+                .to_string();
+            banners.push(PluginBanner {
+                plugin_name: plugin_name.to_string(),
+                id,
+                text: text.chars().take(300).collect(),
+                level,
+            });
+        }
+    }
+
+    let settings_arr = val
+        .get("settings")
+        .and_then(|v| v.as_array())
+        .or_else(|| {
+            val.get("settings_schema")
+                .and_then(|v| v.get("fields").and_then(|f| f.as_array()).or_else(|| v.as_array()))
+        });
+    if let Some(arr) = settings_arr {
+        let mut fields = Vec::new();
+        for item in arr {
+            let key = item
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if key.is_empty() {
+                continue;
+            }
+            let label = item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&key)
+                .trim()
+                .to_string();
+            let kind = item
+                .get("kind")
+                .or_else(|| item.get("type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("text")
+                .trim()
+                .to_ascii_lowercase();
+            let default_value = item
+                .get("default")
+                .or_else(|| item.get("default_value"))
+                .map(json_scalar_to_string)
+                .unwrap_or_default();
+            let options = item
+                .get("options")
+                .and_then(|v| v.as_array())
+                .map(|opts| {
+                    opts.iter()
+                        .map(json_scalar_to_string)
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            fields.push(PluginSettingField {
+                key,
+                label,
+                kind,
+                default_value,
+                options,
+            });
+        }
+        if !fields.is_empty() {
+            manifest.settings_schema = Some(PluginSettingsSchema {
+                plugin_name: plugin_name.to_string(),
+                fields,
+            });
+        }
+    }
+
+    if let Some(th) = val
+        .get("theme_override")
+        .or_else(|| val.get("theme"))
+        .and_then(|v| v.as_object())
+    {
+        let primary_hex = th
+            .get("primary_hex")
+            .or_else(|| th.get("primary"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let accent_hex = th
+            .get("accent_hex")
+            .or_else(|| th.get("accent"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !primary_hex.is_empty() || !accent_hex.is_empty() {
+            manifest.theme_override = Some(PluginThemeOverride {
+                plugin_name: plugin_name.to_string(),
+                primary_hex,
+                accent_hex,
+            });
+        }
+    }
+
+    (manifest, banners)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -274,6 +671,7 @@ struct RunTarget {
     ast: Option<AST>,
     compile_error: Option<String>,
     hooks: LifecycleHooks,
+    has_ui_perm: bool,
 }
 
 struct RunOutcome {
@@ -454,6 +852,8 @@ fn build_engine(
     actions: Arc<Mutex<Vec<PluginAction>>>,
     logs: Arc<Mutex<Vec<String>>>,
     commands_out: Option<Arc<Mutex<Vec<String>>>>,
+    ui_registry: Arc<Mutex<PluginUiRegistry>>,
+    has_ui_perm: bool,
 ) -> Engine {
     let mut engine = build_compile_engine();
     engine.set_max_operations(MAX_OPERATIONS);
@@ -727,6 +1127,79 @@ fn build_engine(
         }
         false
     });
+    {
+        let ui_reg = ui_registry.clone();
+        let pname = plugin_name.to_string();
+        engine.register_fn("register_ui", move |spec: Dynamic| -> bool {
+            if !has_ui_perm {
+                return false;
+            }
+            let val = if spec.is_string() {
+                let raw = spec.into_string().unwrap_or_default();
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    return false;
+                };
+                v
+            } else {
+                dynamic_to_json(spec)
+            };
+            if let Ok(mut reg) = ui_reg.lock() {
+                reg.apply_manifest_json(&pname, &val);
+                return true;
+            }
+            false
+        });
+    }
+    {
+        let ui_reg = ui_registry.clone();
+        let pname = plugin_name.to_string();
+        engine.register_fn("set_banner", move |id: &str, text: &str, level: &str| -> bool {
+            if !has_ui_perm {
+                return false;
+            }
+            ui_reg
+                .lock()
+                .map(|mut reg| reg.set_banner(&pname, id, text, level))
+                .unwrap_or(false)
+        });
+    }
+    {
+        let ui_reg = ui_registry;
+        let pname = plugin_name.to_string();
+        engine.register_fn("clear_banner", move |id: &str| -> bool {
+            if !has_ui_perm {
+                return false;
+            }
+            ui_reg
+                .lock()
+                .map(|mut reg| reg.clear_banner(&pname, id))
+                .unwrap_or(false)
+        });
+    }
+    {
+        let actions = actions.clone();
+        engine.register_fn("show_toast", move |text: &str| -> bool {
+            if !has_ui_perm {
+                return false;
+            }
+            let t = text.trim();
+            if t.is_empty() {
+                return false;
+            }
+            let short: String = t.chars().take(300).collect();
+            if let Ok(mut a) = actions.lock() {
+                if a.len() < MAX_ACTIONS_PER_RUN {
+                    a.push(PluginAction {
+                        kind: "toast".into(),
+                        text: short,
+                        ..Default::default()
+                    });
+                    return true;
+                }
+            }
+            false
+        });
+    }
     engine
 }
 
@@ -742,6 +1215,7 @@ pub struct PluginBus {
     actions: Arc<Mutex<Vec<PluginAction>>>,
     logs: Arc<Mutex<Vec<String>>>,
     commands: Mutex<HashMap<String, String>>,
+    ui_registry: Arc<Mutex<PluginUiRegistry>>,
 }
 
 impl PluginBus {
@@ -774,6 +1248,7 @@ impl PluginBus {
             actions,
             logs,
             commands: Mutex::new(HashMap::new()),
+            ui_registry: Arc::new(Mutex::new(PluginUiRegistry::default())),
         }
     }
 
@@ -887,6 +1362,8 @@ impl PluginBus {
                 actions.clone(),
                 logs.clone(),
                 Some(cmds_out.clone()),
+                self.ui_registry.clone(),
+                target.has_ui_perm,
             );
             let mut scope = Scope::new();
             scope.push("plugin_name", target.name.clone());
@@ -978,6 +1455,9 @@ impl PluginBus {
 
     /// Initial load of every `*.rhai` file and native manifest in the plugins dir.
     pub fn load_all(&self) {
+        if let Ok(mut reg) = self.ui_registry.lock() {
+            reg.clear();
+        }
         let state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
         let files = self.scan_files();
         let mut on_load_targets = Vec::new();
@@ -999,6 +1479,7 @@ impl PluginBus {
                             ast: p.ast.clone(),
                             compile_error: p.compile_error.clone(),
                             hooks: p.hooks.clone(),
+                            has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
                         });
                     }
                     plugins.push(p);
@@ -1009,6 +1490,7 @@ impl PluginBus {
 
         let discovered = self.scan_native_manifests();
         let mut native_on_load = Vec::new();
+        let mut native_ui_targets = Vec::new();
         if let Ok(mut natives) = self.native_plugins.lock() {
             natives.clear();
             for mut np in discovered {
@@ -1023,6 +1505,9 @@ impl PluginBus {
                             np.enabled = true;
                             np.error_disabled = false;
                             if let Some(rt) = np.runtime() {
+                                if np.permissions.contains(&PluginPermission::Ui) {
+                                    native_ui_targets.push((np.name.clone(), rt.clone()));
+                                }
                                 native_on_load.push((
                                     np.manifest_path.clone(),
                                     np.name.clone(),
@@ -1043,7 +1528,38 @@ impl PluginBus {
             }
         }
         self.run_native_on_load(native_on_load);
+        self.collect_native_ui_manifests(native_ui_targets);
         self.rebuild_commands();
+    }
+
+    fn collect_native_ui_manifests(&self, targets: Vec<(String, Arc<native::NativeRuntime>)>) {
+        for (name, rt) in targets {
+            match rt.get_ui_manifest() {
+                Ok(raw) => {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        match serde_json::from_str::<serde_json::Value>(trimmed) {
+                            Ok(val) => {
+                                if let Ok(mut reg) = self.ui_registry.lock() {
+                                    reg.apply_manifest_json(&name, &val);
+                                }
+                            }
+                            Err(e) => {
+                                push_log(
+                                    &self.logs,
+                                    &name,
+                                    "warn",
+                                    &format!("invalid native UI manifest JSON: {e}"),
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    push_log(&self.logs, &name, "warn", &e);
+                }
+            }
+        }
     }
 
     fn scan_native_manifests(&self) -> Vec<NativePlugin> {
@@ -1108,8 +1624,11 @@ impl PluginBus {
                             ast: p.ast.clone(),
                             compile_error: p.compile_error.clone(),
                             hooks: p.hooks.clone(),
+                            has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
                         });
                     }
+                } else {
+                    p.loaded_hook_ran = false;
                 }
             }
         }
@@ -1122,6 +1641,11 @@ impl PluginBus {
                 state.set_enabled(name, enabled);
                 state.save(&self.state_dir())?;
             }
+            if !enabled {
+                if let Ok(mut reg) = self.ui_registry.lock() {
+                    reg.remove_plugin(name);
+                }
+            }
             if let Some(target) = on_load_target {
                 self.run_on_load_hooks(vec![target]);
             }
@@ -1130,6 +1654,7 @@ impl PluginBus {
         }
 
         let mut native_on_load = Vec::new();
+        let mut native_ui_targets = Vec::new();
         {
             let mut natives = self
                 .native_plugins
@@ -1156,8 +1681,11 @@ impl PluginBus {
                         np.error_disabled = false;
                         np.errors = 0;
                         np.last_error.clear();
-                        if !np.loaded_hook_ran {
-                            if let Some(rt) = np.runtime() {
+                        if let Some(rt) = np.runtime() {
+                            if np.permissions.contains(&PluginPermission::Ui) {
+                                native_ui_targets.push((np.name.clone(), rt.clone()));
+                            }
+                            if !np.loaded_hook_ran {
                                 native_on_load.push((
                                     np.manifest_path.clone(),
                                     np.name.clone(),
@@ -1177,10 +1705,15 @@ impl PluginBus {
                 }
             } else {
                 np.enabled = false;
+                np.loaded_hook_ran = false;
                 np.unload();
+                if let Ok(mut reg) = self.ui_registry.lock() {
+                    reg.remove_plugin(name);
+                }
             }
         }
         self.run_native_on_load(native_on_load);
+        self.collect_native_ui_manifests(native_ui_targets);
         self.rebuild_commands();
         Ok(())
     }
@@ -1191,6 +1724,7 @@ impl PluginBus {
         let files = self.scan_files();
         let state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
         let mut on_load_targets = Vec::new();
+        let mut removed_or_changed_names: Vec<String> = Vec::new();
         let mut changed_any = false;
         {
             let mut plugins = match self.plugins.lock() {
@@ -1198,7 +1732,13 @@ impl PluginBus {
                 Err(_) => return,
             };
             let before_len = plugins.len();
-            plugins.retain(|p| files.iter().any(|(fp, _)| *fp == p.path));
+            plugins.retain(|p| {
+                let keep = files.iter().any(|(fp, _)| *fp == p.path);
+                if !keep {
+                    removed_or_changed_names.push(p.name.clone());
+                }
+                keep
+            });
             if plugins.len() != before_len {
                 changed_any = true;
             }
@@ -1210,6 +1750,9 @@ impl PluginBus {
                 };
                 if !changed {
                     continue;
+                }
+                if let Some(old) = existing {
+                    removed_or_changed_names.push(old.name.clone());
                 }
                 changed_any = true;
                 if let Some(mut p) = self.load_file(path, &state) {
@@ -1223,6 +1766,7 @@ impl PluginBus {
                             ast: p.ast.clone(),
                             compile_error: p.compile_error.clone(),
                             hooks: p.hooks.clone(),
+                            has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
                         });
                     }
                     if let Some(pos) = plugins.iter().position(|q| q.path == *path) {
@@ -1233,16 +1777,29 @@ impl PluginBus {
                 }
             }
         }
+        if !removed_or_changed_names.is_empty() {
+            if let Ok(mut reg) = self.ui_registry.lock() {
+                for name in &removed_or_changed_names {
+                    reg.remove_plugin(name);
+                }
+            }
+        }
         self.run_on_load_hooks(on_load_targets);
 
         let discovered = self.scan_native_manifests();
         let mut native_on_load = Vec::new();
+        let mut native_ui_targets = Vec::new();
+        let mut native_removed_or_changed = Vec::new();
         if let Ok(mut natives) = self.native_plugins.lock() {
             let before_len = natives.len();
             natives.retain(|n| {
-                discovered
+                let keep = discovered
                     .iter()
-                    .any(|d| d.manifest_path == n.manifest_path)
+                    .any(|d| d.manifest_path == n.manifest_path);
+                if !keep {
+                    native_removed_or_changed.push(n.name.clone());
+                }
+                keep
             });
             if natives.len() != before_len {
                 changed_any = true;
@@ -1253,6 +1810,7 @@ impl PluginBus {
                     if old.mtime == d.mtime {
                         continue;
                     }
+                    native_removed_or_changed.push(old.name.clone());
                     d.runs = old.runs;
                 }
                 changed_any = true;
@@ -1264,6 +1822,9 @@ impl PluginBus {
                             d.enabled = true;
                             d.error_disabled = false;
                             if let Some(rt) = d.runtime() {
+                                if d.permissions.contains(&PluginPermission::Ui) {
+                                    native_ui_targets.push((d.name.clone(), rt.clone()));
+                                }
                                 native_on_load.push((d.manifest_path.clone(), d.name.clone(), rt));
                             }
                         }
@@ -1286,7 +1847,15 @@ impl PluginBus {
                 }
             }
         }
+        if !native_removed_or_changed.is_empty() {
+            if let Ok(mut reg) = self.ui_registry.lock() {
+                for name in &native_removed_or_changed {
+                    reg.remove_plugin(name);
+                }
+            }
+        }
         self.run_native_on_load(native_on_load);
+        self.collect_native_ui_manifests(native_ui_targets);
         if changed_any {
             self.rebuild_commands();
         }
@@ -1334,6 +1903,7 @@ impl PluginBus {
                     ast: p.ast.clone(),
                     compile_error: p.compile_error.clone(),
                     hooks: p.hooks.clone(),
+                    has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
                 })
                 .collect(),
             Err(_) => return Vec::new(),
@@ -1371,7 +1941,15 @@ impl PluginBus {
                     continue;
                 }
 
-                let engine = build_engine(&target.name, db, actions.clone(), logs.clone(), None);
+                let engine = build_engine(
+                    &target.name,
+                    db,
+                    actions.clone(),
+                    logs.clone(),
+                    None,
+                    self.ui_registry.clone(),
+                    target.has_ui_perm,
+                );
                 let mut scope = Scope::new();
                 scope.push("ev", Dynamic::from(ev_map.clone()));
                 scope.push("plugin_name", target.name.clone());
@@ -1554,6 +2132,7 @@ impl PluginBus {
                         ast: p.ast.clone(),
                         compile_error: p.compile_error.clone(),
                         hooks: p.hooks.clone(),
+                        has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
                     }));
                 }
             }
@@ -1613,8 +2192,15 @@ impl PluginBus {
                         });
                         continue;
                     };
-                    let engine =
-                        build_engine(&t.name, db, actions.clone(), logs.clone(), None);
+                    let engine = build_engine(
+                        &t.name,
+                        db,
+                        actions.clone(),
+                        logs.clone(),
+                        None,
+                        self.ui_registry.clone(),
+                        t.has_ui_perm,
+                    );
                     let ev_map = ev.to_map();
                     let mut scope = Scope::new();
                     scope.push("ev", Dynamic::from(ev_map.clone()));
@@ -1799,6 +2385,7 @@ impl PluginBus {
                     ast: p.ast.clone(),
                     compile_error: p.compile_error.clone(),
                     hooks: p.hooks.clone(),
+                    has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
                 })
         });
         if let Some(target) = rhai_target {
@@ -1807,8 +2394,15 @@ impl PluginBus {
                 let actions: Arc<Mutex<Vec<PluginAction>>> = Arc::new(Mutex::new(Vec::new()));
                 let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
                 let db = Arc::new(Mutex::new(db_path));
-                let engine =
-                    build_engine(&target.name, db, actions.clone(), logs.clone(), None);
+                let engine = build_engine(
+                    &target.name,
+                    db,
+                    actions.clone(),
+                    logs.clone(),
+                    None,
+                    self.ui_registry.clone(),
+                    target.has_ui_perm,
+                );
                 let ev_map = ev.to_map();
                 let mut scope = Scope::new();
                 scope.push("ev", Dynamic::from(ev_map.clone()));
@@ -1882,6 +2476,217 @@ impl PluginBus {
                 }
             }
         }
+    }
+
+    /// Snapshot of all declarative UI contributions from enabled `ui`-permitted plugins.
+    pub fn ui_snapshot(&self) -> PluginUiSnapshot {
+        self.ui_registry
+            .lock()
+            .map(|r| r.snapshot())
+            .unwrap_or_default()
+    }
+
+    /// Optional active theme override from an enabled `ui`-permitted plugin.
+    pub fn theme_override(&self) -> Option<PluginThemeOverride> {
+        self.ui_registry
+            .lock()
+            .ok()
+            .and_then(|r| r.snapshot().theme_override)
+    }
+
+    /// Programmatically set or update a top-of-chat banner for a `ui`-permitted plugin.
+    pub fn set_banner(&self, plugin_name: &str, id: &str, text: &str, level: &str) -> bool {
+        let allowed = self
+            .plugins
+            .lock()
+            .map(|ps| {
+                ps.iter().any(|p| {
+                    p.name == plugin_name
+                        && p.enabled
+                        && !p.error_disabled
+                        && p.permissions.contains(&PluginPermission::Ui)
+                })
+            })
+            .unwrap_or(false)
+            || self
+                .native_plugins
+                .lock()
+                .map(|ns| {
+                    ns.iter().any(|n| {
+                        n.name == plugin_name
+                            && n.enabled
+                            && !n.error_disabled
+                            && n.permissions.contains(&PluginPermission::Ui)
+                    })
+                })
+                .unwrap_or(false);
+        if !allowed {
+            return false;
+        }
+        self.ui_registry
+            .lock()
+            .map(|mut r| r.set_banner(plugin_name, id, text, level))
+            .unwrap_or(false)
+    }
+
+    /// Clear a banner owned by `plugin_name`.
+    pub fn clear_banner(&self, plugin_name: &str, id: &str) -> bool {
+        self.ui_registry
+            .lock()
+            .map(|mut r| r.clear_banner(plugin_name, id))
+            .unwrap_or(false)
+    }
+
+    /// Dispatch a quick-action button click to the owning `ui`-permitted plugin.
+    pub fn emit_ui_action(&self, plugin_name: &str, action_id: &str, thread_id: &str) {
+        self.reload_if_changed();
+        let ev = PluginEvent {
+            kind: "ui_action".into(),
+            thread_id: thread_id.to_string(),
+            action_id: action_id.to_string(),
+            command: action_id.to_string(),
+            ..Default::default()
+        };
+
+        let rhai_target: Option<RunTarget> = self.plugins.lock().ok().and_then(|ps| {
+            ps.iter()
+                .find(|p| {
+                    p.name == plugin_name
+                        && p.enabled
+                        && !p.error_disabled
+                        && p.hooks.on_ui_action
+                        && p.permissions.contains(&PluginPermission::Ui)
+                })
+                .map(|p| RunTarget {
+                    path: p.path.clone(),
+                    name: p.name.clone(),
+                    ast: p.ast.clone(),
+                    compile_error: p.compile_error.clone(),
+                    hooks: p.hooks.clone(),
+                    has_ui_perm: true,
+                })
+        });
+        if let Some(target) = rhai_target {
+            if let Some(ast) = target.ast {
+                let db_path = self.db_path.lock().map(|d| d.clone()).unwrap_or_default();
+                let actions: Arc<Mutex<Vec<PluginAction>>> = Arc::new(Mutex::new(Vec::new()));
+                let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+                let db = Arc::new(Mutex::new(db_path));
+                let engine = build_engine(
+                    &target.name,
+                    db,
+                    actions.clone(),
+                    logs.clone(),
+                    None,
+                    self.ui_registry.clone(),
+                    target.has_ui_perm,
+                );
+                let ev_map = ev.to_map();
+                let mut scope = Scope::new();
+                scope.push("ev", Dynamic::from(ev_map.clone()));
+                scope.push("plugin_name", target.name.clone());
+                let res = engine.call_fn::<Dynamic>(
+                    &mut scope,
+                    &ast,
+                    "on_ui_action",
+                    (Dynamic::from(ev_map),),
+                );
+                let err = match res {
+                    Ok(_) => None,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        push_log(&logs, &target.name, "error", &msg);
+                        Some(msg)
+                    }
+                };
+                Self::flush_run(&logs, &actions, &self.logs, &self.actions);
+                if let Ok(mut plugins) = self.plugins.lock() {
+                    if let Some(p) = plugins.iter_mut().find(|p| p.path == target.path) {
+                        p.runs += 1;
+                        if let Some(msg) = err {
+                            p.errors += 1;
+                            p.last_error = msg;
+                            if p.errors >= MAX_CONSECUTIVE_ERRORS {
+                                p.error_disabled = true;
+                            }
+                        } else {
+                            p.errors = 0;
+                            p.last_error.clear();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let native_target = self.native_plugins.lock().ok().and_then(|ns| {
+            ns.iter()
+                .find(|n| {
+                    n.name == plugin_name
+                        && n.enabled
+                        && !n.error_disabled
+                        && n.permissions.contains(&PluginPermission::Ui)
+                })
+                .and_then(|n| n.runtime().map(|rt| (n.manifest_path.clone(), rt)))
+        });
+        if let Some((manifest_path, rt)) = native_target {
+            let res = rt.call_event(&ev.to_json_string());
+            let err = match res {
+                Ok(_) => None,
+                Err(e) => {
+                    push_log(&self.logs, plugin_name, "error", &e);
+                    Some(e)
+                }
+            };
+            if let Ok(mut natives) = self.native_plugins.lock() {
+                if let Some(np) = natives
+                    .iter_mut()
+                    .find(|n| n.manifest_path == manifest_path)
+                {
+                    np.runs += 1;
+                    if let Some(msg) = err {
+                        np.errors += 1;
+                        np.last_error = msg;
+                        if np.errors >= MAX_CONSECUTIVE_ERRORS {
+                            np.error_disabled = true;
+                            np.enabled = false;
+                            np.unload();
+                        }
+                    } else {
+                        np.errors = 0;
+                        np.last_error.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Save a plugin setting value into the active account's SQLite KV store (`plugin_<name>__<key>`).
+    pub fn save_plugin_setting(&self, plugin_name: &str, key: &str, value: &str) -> bool {
+        let dbp = current_db(&self.db_path);
+        if dbp.is_empty() || plugin_name.is_empty() || key.is_empty() {
+            return false;
+        }
+        let scoped_key = format!("plugin_{plugin_name}__{key}");
+        crate::store::MessageStore::open(&dbp)
+            .and_then(|mut s| {
+                s.thread_kv_set(PLUGIN_KV_THREAD, &scoped_key, value)?;
+                Ok(())
+            })
+            .is_ok()
+    }
+
+    /// Read a plugin setting value from the active account's SQLite KV store (`plugin_<name>__<key>`).
+    pub fn get_plugin_setting(&self, plugin_name: &str, key: &str) -> String {
+        let dbp = current_db(&self.db_path);
+        if dbp.is_empty() || plugin_name.is_empty() || key.is_empty() {
+            return String::new();
+        }
+        let scoped_key = format!("plugin_{plugin_name}__{key}");
+        crate::store::MessageStore::open(&dbp)
+            .ok()
+            .and_then(|s| s.thread_kv_get(PLUGIN_KV_THREAD, &scoped_key))
+            .unwrap_or_default()
     }
 
     fn flush_logs(logs: &Arc<Mutex<Vec<String>>>, bus_logs: &Mutex<Vec<String>>) {
