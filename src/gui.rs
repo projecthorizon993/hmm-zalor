@@ -715,8 +715,10 @@ pub enum GuiEvent {
     LoginFailed(String),
     ThreadsUpdated(Vec<Thread>),
     /// A batch received directly from a live message transport.
-    LiveThreadsUpdated(Vec<Thread>),
-    SuppressPluginNotify,
+    LiveThreadsUpdated {
+        threads: Vec<Thread>,
+        suppress_plugin_notify: bool,
+    },
     /// Hydrated historical messages loaded from SQLite/cloud; merged for display without firing live triggers.
     HistoryThreadsLoaded {
         threads: Vec<Thread>,
@@ -2069,7 +2071,6 @@ pub struct ZaloGuiApp {
     reaction_unread_counts: HashMap<String, usize>,
     /// Message IDs that have already triggered an unread bump/notification in this session (#146).
     notified_msg_ids: HashSet<String>,
-    suppress_plugin_notify: bool,
     /// `(uin, banner progress)`: persisted so replayed reactions do not re-banner.
     reaction_banner_mark: (String, crate::reactions::BannerMark),
     link_metadata_cache: HashMap<String, crate::chat::LinkMetadata>,
@@ -2550,7 +2551,6 @@ impl ZaloGuiApp {
             unread_counts: HashMap::new(),
             reaction_unread_counts: HashMap::new(),
             notified_msg_ids: HashSet::new(),
-            suppress_plugin_notify: false,
             reaction_banner_mark: (String::new(), Default::default()),
             link_metadata_cache: HashMap::new(),
             loading_link_previews: HashSet::new(),
@@ -3966,7 +3966,14 @@ impl ZaloGuiApp {
         self.clear_pending_texture_uploads();
         self.incoming_popup = None;
         self.reaction_inbox = crate::reactions::ReactionInbox::default();
+        self.clear_plugin_settings_ui_cache();
         self.publish_known_threads();
+    }
+
+    fn clear_plugin_settings_ui_cache(&mut self) {
+        self.plugin_setting_drafts.clear();
+        self.plugin_setting_loaded.clear();
+        self.plugin_setting_dirty.clear();
     }
 
     /// Clear active thread's unread badge and advance its read-point when focused (#146).
@@ -4090,7 +4097,14 @@ impl ZaloGuiApp {
             {
                 continue;
             }
-            let live_delivery = matches!(&event, GuiEvent::LiveThreadsUpdated(_));
+            let live_delivery = matches!(&event, GuiEvent::LiveThreadsUpdated { .. });
+            let suppress_plugin_notify = matches!(
+                &event,
+                GuiEvent::LiveThreadsUpdated {
+                    suppress_plugin_notify: true,
+                    ..
+                }
+            );
             let is_history_delivery = matches!(&event, GuiEvent::HistoryThreadsLoaded { .. });
             if let GuiEvent::HistoryThreadsLoaded { account_uin, .. } = &event {
                 if !account_uin.is_empty()
@@ -4169,6 +4183,7 @@ impl ZaloGuiApp {
                         self.selected_thread_index = 0;
                         self.refresh_scheduled_items();
                         self.refresh_saved_items();
+                        self.clear_plugin_settings_ui_cache();
                         self.publish_known_threads();
                     }
                     self.login_in_progress = false;
@@ -4190,11 +4205,10 @@ impl ZaloGuiApp {
                     self.finish_windows_quit(ctx);
                     break;
                 }
-                GuiEvent::SuppressPluginNotify => {
-                    self.suppress_plugin_notify = true;
-                }
                 GuiEvent::ThreadsUpdated(updates)
-                | GuiEvent::LiveThreadsUpdated(updates)
+                | GuiEvent::LiveThreadsUpdated {
+                    threads: updates, ..
+                }
                 | GuiEvent::HistoryThreadsLoaded {
                     threads: updates, ..
                 } => {
@@ -4587,10 +4601,9 @@ impl ZaloGuiApp {
                                 self.show_toast(toast);
                             }
                         }
-                        let suppress_plugin = std::mem::take(&mut self.suppress_plugin_notify);
                         let notify = new_incoming_alert
                             && self.settings.enable_notifications
-                            && !suppress_plugin;
+                            && !suppress_plugin_notify;
                         if notify {
                             if self.settings.play_notification_sound {
                                 crate::media::play_notification_chime();
@@ -4716,6 +4729,7 @@ impl ZaloGuiApp {
                     self.group_stats_loading.clear();
                     self.group_summary_pending = None;
                     self.group_jump_pending = None;
+                    self.clear_plugin_settings_ui_cache();
                 }
                 GuiEvent::BackgroundAccountActivity(activity) => {
                     self.handle_background_account_activity(activity);
@@ -4789,6 +4803,7 @@ impl ZaloGuiApp {
                     self.reaction_inbox = crate::reactions::ReactionInbox::default();
                     self.refresh_scheduled_items();
                     self.refresh_saved_items();
+                    self.clear_plugin_settings_ui_cache();
                     self.publish_known_threads();
                     if let Some(tx) = WORKER_TX.get() {
                         let _ = tx.send(WorkerCmd::RefreshThreads);

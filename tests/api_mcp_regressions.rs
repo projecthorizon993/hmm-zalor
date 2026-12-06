@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use zalo_rust::api_mcp::{handle_mcp_request, handle_rest_request, run_local_http_server};
+use zalo_rust::api_mcp::{
+    format_http_status_line, handle_mcp_request, handle_rest_request, run_local_http_server,
+};
 use zalo_rust::session::{LoginInfo, Session};
 use zalo_rust::store::{self, MessageStore, StoredMessage, StoredThread};
 
@@ -282,10 +284,22 @@ async fn api_mcp_lists_toggles_and_routes_plugins() {
         r#"# @plugin name=api_echo version=1.0.0 permissions=integration,messages
 fn on_api(ev) {
     log("api hit: " + ev.route);
+    if ev.route == "forbidden" {
+        return #{ status: 403, body: #{ error: "denied" } };
+    }
+    if ev.route == "unavailable" {
+        return #{ status: 503, body: #{ error: "busy" } };
+    }
     #{
         status: 201,
         body: #{ route: ev.route, echo: ev.text }
     }
+}
+fn on_send(ev) {
+    if ev.text.contains("blockme") {
+        return #{ action: "cancel", reason: "policy" };
+    }
+    #{ action: "allow" }
 }
 "#,
     )
@@ -412,4 +426,58 @@ fn on_api(ev) {
     let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
     assert_eq!(parsed["status"], 201);
     assert_eq!(parsed["data"]["echo"], "mcp-hi");
+
+    let (code_403, body_403) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/plugins/ext/api_echo/forbidden",
+        "",
+        "",
+    )
+    .await;
+    assert_eq!(code_403, 403);
+    assert_eq!(body_403["ok"], false);
+    assert_eq!(format_http_status_line(code_403), "403 Forbidden");
+
+    let (code_503, body_503) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/plugins/ext/api_echo/unavailable",
+        "",
+        "",
+    )
+    .await;
+    assert_eq!(code_503, 503);
+    assert_eq!(body_503["ok"], false);
+    assert_eq!(format_http_status_line(code_503), "503 Service Unavailable");
+
+    let (send_code, send_body) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/messages/send",
+        r#"{"to_id":"t_1","text":"please blockme"}"#,
+        "",
+    )
+    .await;
+    assert_eq!(send_code, 400);
+    assert_eq!(send_body["cancelled"], true);
+    assert!(send_body["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("policy"));
+}
+
+#[test]
+fn format_http_status_line_preserves_custom_and_error_codes() {
+    assert_eq!(format_http_status_line(200), "200 OK");
+    assert_eq!(format_http_status_line(201), "201 Created");
+    assert_eq!(format_http_status_line(202), "202 Accepted");
+    assert_eq!(format_http_status_line(204), "204 No Content");
+    assert_eq!(format_http_status_line(400), "400 Bad Request");
+    assert_eq!(format_http_status_line(401), "401 Unauthorized");
+    assert_eq!(format_http_status_line(403), "403 Forbidden");
+    assert_eq!(format_http_status_line(404), "404 Not Found");
+    assert_eq!(format_http_status_line(503), "503 Service Unavailable");
+    assert_eq!(format_http_status_line(0), "500 Internal Server Error");
+    assert_eq!(format_http_status_line(999), "500 Internal Server Error");
 }

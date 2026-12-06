@@ -343,6 +343,47 @@ pub(crate) struct NativePlugin {
     runtime: Option<Arc<NativeRuntime>>,
 }
 
+/// Load the native dynamic library and validate its ABI vtable without holding bus locks.
+pub(crate) fn load_native_runtime(
+    lib_path: &Path,
+    abi_version: u32,
+    host_state: &Arc<NativeHostState>,
+) -> Result<Arc<NativeRuntime>, String> {
+    if abi_version != CTDOZ_PLUGIN_ABI_VERSION {
+        return Err(format!(
+            "ABI version mismatch in plugin.json: expected {CTDOZ_PLUGIN_ABI_VERSION}, got {abi_version}"
+        ));
+    }
+
+    let lib = DynLib::open(lib_path)?;
+    let init_fn = lib.get_init_fn()?;
+    let host_api = build_host_api(host_state);
+    let vtable_ptr = unsafe { init_fn(&host_api, CTDOZ_PLUGIN_ABI_VERSION) };
+    if vtable_ptr.is_null() {
+        return Err("ctdoz_plugin_init returned null vtable".to_string());
+    }
+    let vtable = unsafe { *vtable_ptr };
+    if vtable.abi_version != CTDOZ_PLUGIN_ABI_VERSION {
+        return Err(format!(
+            "ABI version mismatch: expected {CTDOZ_PLUGIN_ABI_VERSION}, got {}",
+            vtable.abi_version
+        ));
+    }
+    if vtable.on_event.is_none() {
+        return Err("native plugin vtable has null on_event".to_string());
+    }
+    if vtable.free_str.is_none() {
+        return Err("native plugin vtable has null free_str".to_string());
+    }
+
+    Ok(Arc::new(NativeRuntime {
+        vtable,
+        _lib: lib,
+        _host_state: host_state.clone(),
+        call_lock: Mutex::new(()),
+    }))
+}
+
 impl NativePlugin {
     /// Discover `<plugins-dir>/native/<folder>/plugin.json` without loading any dynamic library.
     pub fn discover(dir: &Path) -> Vec<NativePlugin> {
@@ -439,47 +480,24 @@ impl NativePlugin {
         if self.runtime.is_some() {
             return Ok(());
         }
-        if self.abi_version != CTDOZ_PLUGIN_ABI_VERSION {
-            return Err(format!(
-                "ABI version mismatch in plugin.json: expected {CTDOZ_PLUGIN_ABI_VERSION}, got {}",
-                self.abi_version
-            ));
-        }
-
-        let lib = DynLib::open(&self.lib_path)?;
-        let init_fn = lib.get_init_fn()?;
-        let host_api = build_host_api(host_state);
-        let vtable_ptr = unsafe { init_fn(&host_api, CTDOZ_PLUGIN_ABI_VERSION) };
-        if vtable_ptr.is_null() {
-            return Err("ctdoz_plugin_init returned null vtable".to_string());
-        }
-        let vtable = unsafe { *vtable_ptr };
-        if vtable.abi_version != CTDOZ_PLUGIN_ABI_VERSION {
-            return Err(format!(
-                "ABI version mismatch: expected {CTDOZ_PLUGIN_ABI_VERSION}, got {}",
-                vtable.abi_version
-            ));
-        }
-        if vtable.on_event.is_none() {
-            return Err("native plugin vtable has null on_event".to_string());
-        }
-        if vtable.free_str.is_none() {
-            return Err("native plugin vtable has null free_str".to_string());
-        }
-
-        self.runtime = Some(Arc::new(NativeRuntime {
-            vtable,
-            _lib: lib,
-            _host_state: host_state.clone(),
-            call_lock: Mutex::new(()),
-        }));
+        self.runtime = Some(load_native_runtime(
+            &self.lib_path,
+            self.abi_version,
+            host_state,
+        )?);
         Ok(())
     }
 
-    /// Drop the runtime handle, invoking `on_unload` and unloading the OS library once idle.
-    pub fn unload(&mut self) {
-        self.runtime = None;
+    pub fn set_runtime(&mut self, rt: Arc<NativeRuntime>) {
+        self.runtime = Some(rt);
+    }
+
+    /// Detach the runtime handle so the caller can drop it (invoking `on_unload` and
+    /// unloading the OS library) outside any mutex lock.
+    #[must_use]
+    pub fn unload(&mut self) -> Option<Arc<NativeRuntime>> {
         self.loaded_hook_ran = false;
+        self.runtime.take()
     }
 
     pub fn runtime(&self) -> Option<Arc<NativeRuntime>> {

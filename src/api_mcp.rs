@@ -574,11 +574,33 @@ async fn execute_tool_call(
                 return (true, json!({ "error": "Missing required argument: text" }));
             };
             let is_group = args.get("is_group").and_then(Value::as_bool).unwrap_or(false);
+            let final_text = if let Some(bus) = crate::plugins::bus().cloned() {
+                let hook_tid = to_id.to_string();
+                let hook_text = text.to_string();
+                match tokio::task::spawn_blocking(move || {
+                    bus.run_on_send(&hook_tid, &hook_text, is_group)
+                })
+                .await
+                {
+                    Ok(crate::plugins::SendHookResult::Cancel(reason)) => {
+                        let err = if reason.trim().is_empty() {
+                            "Tin nhắn đã bị plugin hủy".to_string()
+                        } else {
+                            format!("Plugin đã chặn gửi: {reason}")
+                        };
+                        return (true, json!({ "ok": false, "cancelled": true, "error": err }));
+                    }
+                    Ok(crate::plugins::SendHookResult::Allow(modified)) => modified,
+                    Err(_) => text.to_string(),
+                }
+            } else {
+                text.to_string()
+            };
             let s = session.lock().await.clone();
             let res = if is_group {
-                chat::send_group_message(&s, to_id, text).await
+                chat::send_group_message(&s, to_id, &final_text).await
             } else {
-                chat::send_message(&s, to_id, text).await
+                chat::send_message(&s, to_id, &final_text).await
             };
             match res {
                 Ok(resp) => (false, json!({ "ok": true, "to_id": to_id, "response": resp })),
@@ -750,12 +772,14 @@ async fn execute_tool_call(
             let Some(enabled) = args.get("enabled").and_then(Value::as_bool) else {
                 return (true, json!({ "error": "Missing required boolean argument: enabled" }));
             };
-            let Some(bus) = crate::plugins::bus() else {
+            let Some(bus) = crate::plugins::bus().cloned() else {
                 return (true, json!({ "error": "Plugin system not initialized" }));
             };
-            match bus.set_plugin_enabled(plugin_id, enabled) {
-                Ok(()) => (false, json!({ "ok": true, "id": plugin_id, "enabled": enabled })),
-                Err(e) => (true, json!({ "error": e })),
+            let pid = plugin_id.to_string();
+            match tokio::task::spawn_blocking(move || bus.set_plugin_enabled(&pid, enabled)).await {
+                Ok(Ok(())) => (false, json!({ "ok": true, "id": plugin_id, "enabled": enabled })),
+                Ok(Err(e)) => (true, json!({ "error": e })),
+                Err(e) => (true, json!({ "error": format!("Plugin task failed: {e}") })),
             }
         }
         "reload_plugins" => {
@@ -765,12 +789,18 @@ async fn execute_tool_call(
                     json!({ "error": "wrong_thread: plugin tools are global-only (run unbound --mcp)" }),
                 );
             }
-            let Some(bus) = crate::plugins::bus() else {
+            let Some(bus) = crate::plugins::bus().cloned() else {
                 return (true, json!({ "error": "Plugin system not initialized" }));
             };
-            bus.reload_all();
-            let plugins = bus.snapshot();
-            (false, json!({ "ok": true, "plugins": plugins }))
+            match tokio::task::spawn_blocking(move || {
+                bus.reload_all();
+                bus.snapshot()
+            })
+            .await
+            {
+                Ok(plugins) => (false, json!({ "ok": true, "plugins": plugins })),
+                Err(e) => (true, json!({ "error": format!("Plugin reload failed: {e}") })),
+            }
         }
         "plugin_logs" => {
             if bound.is_some() {
@@ -803,11 +833,16 @@ async fn execute_tool_call(
                 return (true, json!({ "error": "Missing required argument: route" }));
             };
             let body = args.get("body").and_then(Value::as_str).unwrap_or("");
-            let Some(bus) = crate::plugins::bus() else {
+            let Some(bus) = crate::plugins::bus().cloned() else {
                 return (true, json!({ "error": "Plugin system not initialized" }));
             };
-            match bus.call_api_route(plugin_id, route, body) {
-                Ok((status, resp_body)) => {
+            let pid = plugin_id.to_string();
+            let rt = route.to_string();
+            let body_owned = body.to_string();
+            match tokio::task::spawn_blocking(move || bus.call_api_route(&pid, &rt, &body_owned))
+                .await
+            {
+                Ok(Ok((status, resp_body))) => {
                     let data = serde_json::from_str::<Value>(&resp_body)
                         .unwrap_or_else(|_| Value::String(resp_body.clone()));
                     (
@@ -822,7 +857,8 @@ async fn execute_tool_call(
                         }),
                     )
                 }
-                Err(e) => (true, json!({ "error": e })),
+                Ok(Err(e)) => (true, json!({ "error": e })),
+                Err(e) => (true, json!({ "error": format!("Plugin route task failed: {e}") })),
             }
         }
         _ => (true, json!({ "error": format!("Unknown tool: {name}") })),
@@ -1054,33 +1090,47 @@ pub async fn handle_rest_request(
                     json!({ "ok": false, "error": "Missing boolean field: enabled" }),
                 );
             };
-            let Some(bus) = crate::plugins::bus() else {
+            let Some(bus) = crate::plugins::bus().cloned() else {
                 return (
                     503,
                     json!({ "ok": false, "error": "Plugin system not initialized" }),
                 );
             };
-            match bus.set_plugin_enabled(&plugin_id, enabled) {
-                Ok(()) => (
+            let pid = plugin_id.clone();
+            match tokio::task::spawn_blocking(move || bus.set_plugin_enabled(&pid, enabled)).await {
+                Ok(Ok(())) => (
                     200,
                     json!({ "ok": true, "id": plugin_id, "enabled": enabled }),
                 ),
-                Err(e) => {
+                Ok(Err(e)) => {
                     let code = if e.contains("not found") { 404 } else { 400 };
                     (code, json!({ "ok": false, "error": e }))
                 }
+                Err(e) => (
+                    500,
+                    json!({ "ok": false, "error": format!("Plugin task failed: {e}") }),
+                ),
             }
         }
         ("POST", "/api/v1/plugins/reload") => {
-            let Some(bus) = crate::plugins::bus() else {
+            let Some(bus) = crate::plugins::bus().cloned() else {
                 return (
                     503,
                     json!({ "ok": false, "error": "Plugin system not initialized" }),
                 );
             };
-            bus.reload_all();
-            let plugins = bus.snapshot();
-            (200, json!({ "ok": true, "plugins": plugins }))
+            match tokio::task::spawn_blocking(move || {
+                bus.reload_all();
+                bus.snapshot()
+            })
+            .await
+            {
+                Ok(plugins) => (200, json!({ "ok": true, "plugins": plugins })),
+                Err(e) => (
+                    500,
+                    json!({ "ok": false, "error": format!("Plugin reload failed: {e}") }),
+                ),
+            }
         }
         ("GET", "/api/v1/plugins/logs") => {
             let limit = query_params
@@ -1109,14 +1159,19 @@ pub async fn handle_rest_request(
                     json!({ "ok": false, "error": "Missing plugin_id or route" }),
                 );
             }
-            let Some(bus) = crate::plugins::bus() else {
+            let Some(bus) = crate::plugins::bus().cloned() else {
                 return (
                     503,
                     json!({ "ok": false, "error": "Plugin system not initialized" }),
                 );
             };
-            match bus.call_api_route(&plugin_id, &route, body) {
-                Ok((status, resp_body)) => {
+            let pid = plugin_id.clone();
+            let rt = route.clone();
+            let body_owned = body.to_string();
+            match tokio::task::spawn_blocking(move || bus.call_api_route(&pid, &rt, &body_owned))
+                .await
+            {
+                Ok(Ok((status, resp_body))) => {
                     let data = serde_json::from_str::<Value>(&resp_body)
                         .unwrap_or_else(|_| Value::String(resp_body.clone()));
                     (
@@ -1131,7 +1186,7 @@ pub async fn handle_rest_request(
                         }),
                     )
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     let code = if e.contains("not found") {
                         404
                     } else if e.contains("permission") {
@@ -1141,6 +1196,10 @@ pub async fn handle_rest_request(
                     };
                     (code, json!({ "ok": false, "error": e }))
                 }
+                Err(e) => (
+                    500,
+                    json!({ "ok": false, "error": format!("Plugin route task failed: {e}") }),
+                ),
             }
         }
         ("POST", "/api/v1/mcp") => match serde_json::from_str::<Value>(body) {
@@ -1239,13 +1298,7 @@ pub async fn run_local_http_server(
 
             let (status, json_val) =
                 handle_rest_request(&sess, method, path, body_part, &db).await;
-            let status_text = match status {
-                200 => "200 OK",
-                202 => "202 Accepted",
-                400 => "400 Bad Request",
-                404 => "404 Not Found",
-                _ => "500 Internal Server Error",
-            };
+            let status_text = format_http_status_line(status);
             let body_str = serde_json::to_string(&json_val).unwrap_or_else(|_| "{}".into());
             let resp = format!(
                 "HTTP/1.1 {status_text}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1255,6 +1308,19 @@ pub async fn run_local_http_server(
             let _ = stream.write_all(resp.as_bytes()).await;
         });
     }
+}
+
+/// Format an HTTP/1.1 status code and reason phrase for `100..=599`, falling back to `500 Internal Server Error`.
+pub fn format_http_status_line(status: u16) -> String {
+    if (100..=599).contains(&status) {
+        if let Ok(code) = reqwest::StatusCode::from_u16(status) {
+            let reason = code
+                .canonical_reason()
+                .unwrap_or(if status < 400 { "OK" } else { "Error" });
+            return format!("{status} {reason}");
+        }
+    }
+    "500 Internal Server Error".to_string()
 }
 
 fn url_decode(s: &str) -> String {

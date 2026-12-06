@@ -1474,12 +1474,17 @@ impl ZaloGuiApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    let api_port = crate::plugins::bus().and_then(|b| b.local_api_port());
                     for item in &pack.items {
                         let cid_opt = item.cate_id.or(pack.cate_id);
                         let key = if let (Some(sid), Some(cid)) = (item.sticker_id, cid_opt) {
                             format!("stk_{cid}_{sid}")
                         } else {
-                            format!("pstk_{}_{}_{}", pack.plugin_name, pack.id, item.id)
+                            crate::plugins::plugin_sticker_cache_key(
+                                &pack.plugin_name,
+                                &pack.id,
+                                &item.id,
+                            )
                         };
                         let url = if !item.thumb_url.is_empty() {
                             item.thumb_url.clone()
@@ -1501,7 +1506,7 @@ impl ZaloGuiApp {
                             item.media_url.clone()
                         };
 
-                        if !url.is_empty() {
+                        if crate::plugins::is_valid_plugin_sticker_source_syntax(&url, api_port) {
                             self.request_sticker_image(key.clone(), url);
                         }
 
@@ -1566,12 +1571,20 @@ impl ZaloGuiApp {
                                         item.thumb_url.clone()
                                     };
                                     if !media_url.is_empty() {
-                                        let _ = tx.send(WorkerCmd::SendPluginStickerMedia {
-                                            to_id: thread_id.to_string(),
-                                            is_group,
-                                            url: media_url,
-                                            label: item.label.clone(),
-                                        });
+                                        if crate::plugins::is_valid_plugin_sticker_source_syntax(
+                                            &media_url, api_port,
+                                        ) {
+                                            let _ = tx.send(WorkerCmd::SendPluginStickerMedia {
+                                                to_id: thread_id.to_string(),
+                                                is_group,
+                                                url: media_url,
+                                                label: item.label.clone(),
+                                            });
+                                        } else {
+                                            self.show_toast(
+                                                "Nhãn dán plugin có đường dẫn không hợp lệ.",
+                                            );
+                                        }
                                     }
                                 }
                             }

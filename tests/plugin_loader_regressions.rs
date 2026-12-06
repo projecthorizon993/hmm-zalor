@@ -750,3 +750,196 @@ fn on_message(ev) {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ssrf_blocks_loopback_variants_and_localhost_subdomains_on_local_api_port() {
+    for blocked in [
+        "http://127.0.0.2:19765/api/v1/status",
+        "http://[::ffff:127.0.0.1]:19765/api/v1/status",
+        "http://foo.localhost:19765/api/v1/status",
+        "http://0.0.0.0:19765/api/v1/status",
+        "http://[::1]:19765/api/v1/status",
+        "http://[::]:19765/api/v1/status",
+    ] {
+        let err = zalo_rust::plugins::validate_outbound_url(blocked, Some(19765))
+            .expect_err(&format!("expected SSRF block for {blocked}"));
+        assert!(
+            err.contains("blocked local API port 19765"),
+            "unexpected error for {blocked}: {err}"
+        );
+    }
+    assert!(
+        zalo_rust::plugins::validate_outbound_url("http://127.0.0.2:19999/ok", Some(19765))
+            .is_ok()
+    );
+    assert!(
+        zalo_rust::plugins::validate_outbound_url("https://example.com/sticker.png", Some(19765))
+            .is_ok()
+    );
+
+    let dir = sandbox();
+    fs::write(
+        dir.join("net_variants.rhai"),
+        r#"# @plugin name=net_variants version=1.0.0 permissions=net,messages
+fn on_message(ev) {
+    if ev.text == "v4_alt" {
+        return http_get("http://127.0.0.2:19765/api/v1/status", "{}");
+    }
+    if ev.text == "v6_mapped" {
+        return http_get("http://[::ffff:127.0.0.1]:19765/api/v1/status", "{}");
+    }
+    if ev.text == "sub_localhost" {
+        return http_get("http://foo.localhost:19765/api/v1/status", "{}");
+    }
+    "ok"
+}
+"#,
+    )
+    .unwrap();
+
+    let bus = PluginBus::new(dir.clone(), String::new());
+    bus.set_local_api_port(Some(19765));
+    bus.load_all();
+
+    let t = thread();
+    let mut msg = incoming_msg();
+    for (idx, kind) in ["v4_alt", "v6_mapped", "sub_localhost"].iter().enumerate() {
+        msg.text = (*kind).into();
+        bus.emit(&PluginEvent::message(&t, &msg));
+        let snap = bus.snapshot();
+        let info = snap.iter().find(|p| p.name == "net_variants").unwrap();
+        assert_eq!(info.errors as usize, idx + 1, "failed on {kind}");
+        assert!(
+            info.last_error.contains("blocked local API port 19765"),
+            "unexpected last_error for {kind}: {}",
+            info.last_error
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn error_disabled_clears_commands_and_registries() {
+    let dir = sandbox();
+    fs::write(
+        dir.join("flaky.rhai"),
+        r#"# @plugin name=flaky version=1.0.0 permissions=messages,ui,stickers
+fn on_load() {
+    register_command("flakycmd");
+    register_ui(#{
+        badges: [#{ target: "thread", target_id: "t1", text: "FLAKY" }],
+        quick_actions: [#{ id: "qa1", label: "QA1" }]
+    });
+    set_banner("b1", "Banner", "info");
+    register_sticker_pack(#{
+        id: "p1",
+        name: "Flaky Pack",
+        cate_id: 99123,
+        thumbnail_template: "https://example.com/{cate_id}/{sticker_id}.png",
+        items: [#{ id: "i1", sticker_id: 1, label: "One" }]
+    });
+}
+fn on_message(ev) {
+    let x = 1 / 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let bus = PluginBus::new(dir.clone(), String::new());
+    bus.load_all();
+
+    assert!(bus.has_command("flakycmd"));
+    let ui_before = bus.ui_snapshot();
+    assert_eq!(ui_before.badges.len(), 1);
+    assert_eq!(ui_before.quick_actions.len(), 1);
+    assert_eq!(ui_before.banners.len(), 1);
+    assert_eq!(bus.sticker_packs().len(), 1);
+    assert!(bus.resolve_sticker_url(99123, 1).is_some());
+
+    for _ in 0..3 {
+        bus.emit(&PluginEvent::message(&thread(), &incoming_msg()));
+    }
+
+    let snap = bus.snapshot();
+    let flaky = snap.iter().find(|p| p.name == "flaky").unwrap();
+    assert!(flaky.error_disabled);
+    assert!(!flaky.enabled);
+    assert!(!bus.has_command("flakycmd"));
+    let ui_after = bus.ui_snapshot();
+    assert!(ui_after.badges.is_empty());
+    assert!(ui_after.quick_actions.is_empty());
+    assert!(ui_after.banners.is_empty());
+    assert!(bus.sticker_packs().is_empty());
+    assert_eq!(bus.resolve_sticker_url(99123, 1), None);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sticker_cache_key_and_path_validation_rejects_traversal_and_session() {
+    let key = zalo_rust::plugins::plugin_sticker_cache_key(
+        "../evil",
+        "../../pack",
+        "../session.json",
+    );
+    assert!(key.starts_with("pstk_"));
+    assert!(!key.contains(".."));
+    assert!(!key.contains('/'));
+    assert!(!key.contains('\\'));
+    assert!(!key.contains('.'));
+
+    let root = sandbox();
+    let plugins_dir = root.join("plugins");
+    let pack_dir = plugins_dir.join("pack");
+    fs::create_dir_all(&pack_dir).unwrap();
+    let ok_file = pack_dir.join("ok.png");
+    fs::write(&ok_file, b"png").unwrap();
+    let outside_session = root.join("session.json");
+    fs::write(&outside_session, b"{}").unwrap();
+    let inside_session = plugins_dir.join("session.json");
+    fs::write(&inside_session, b"{}").unwrap();
+
+    assert!(
+        zalo_rust::plugins::resolve_plugin_sticker_local_path(&plugins_dir, "pack/ok.png").is_ok()
+    );
+    let outside_str = outside_session.to_string_lossy().into_owned();
+    for bad in [
+        "../session.json",
+        "..\\session.json",
+        "session.json",
+        "file:///etc/passwd",
+        "file://../session.json",
+        "local:///etc/passwd",
+        outside_str.as_str(),
+    ] {
+        assert!(
+            zalo_rust::plugins::resolve_plugin_sticker_local_path(&plugins_dir, bad).is_err(),
+            "expected path rejection for {bad}"
+        );
+    }
+
+    assert!(!zalo_rust::plugins::is_valid_plugin_sticker_source_syntax(
+        "../session.json",
+        Some(19765)
+    ));
+    assert!(!zalo_rust::plugins::is_valid_plugin_sticker_source_syntax(
+        "file:///tmp/a.png",
+        Some(19765)
+    ));
+    assert!(!zalo_rust::plugins::is_valid_plugin_sticker_source_syntax(
+        "http://127.0.0.1:19765/api/v1/status",
+        Some(19765)
+    ));
+    assert!(zalo_rust::plugins::is_valid_plugin_sticker_source_syntax(
+        "pack/ok.png",
+        Some(19765)
+    ));
+    assert!(zalo_rust::plugins::is_valid_plugin_sticker_source_syntax(
+        "https://example.com/a.png",
+        Some(19765)
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}

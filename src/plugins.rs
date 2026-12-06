@@ -875,6 +875,21 @@ struct RunTarget {
     has_net_perm: bool,
 }
 
+impl RunTarget {
+    fn from_loaded(p: &LoadedPlugin) -> Self {
+        Self {
+            path: p.path.clone(),
+            name: p.name.clone(),
+            ast: p.ast.clone(),
+            compile_error: p.compile_error.clone(),
+            hooks: p.hooks.clone(),
+            has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
+            has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
+            has_net_perm: p.permissions.contains(&PluginPermission::Net),
+        }
+    }
+}
+
 struct RunOutcome {
     path: PathBuf,
     ran: bool,
@@ -1070,13 +1085,57 @@ fn is_blocked_zalo_host(host_lower: &str) -> bool {
     false
 }
 
-pub(crate) fn http_request_guarded(
-    method: &str,
+const MAX_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+fn plugin_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let res = CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("http_request: client error: {e}"))
+    });
+    res.as_ref().map_err(Clone::clone)
+}
+
+fn is_loopback_or_unspecified_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return true;
+            }
+            match v6.segments() {
+                [0, 0, 0, 0, 0, 0xffff, s6, s7] => {
+                    let v4 = std::net::Ipv4Addr::from(((s6 as u32) << 16) | (s7 as u32));
+                    v4.is_loopback() || v4.is_unspecified()
+                }
+                [0, 0, 0, 0, 0, 0, s6, s7] => {
+                    let v4 = std::net::Ipv4Addr::from(((s6 as u32) << 16) | (s7 as u32));
+                    v4.is_loopback() || v4.is_unspecified()
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+fn is_loopback_or_unspecified_host(bare_host_lower: &str) -> bool {
+    if bare_host_lower == "localhost" || bare_host_lower.ends_with(".localhost") {
+        return true;
+    }
+    bare_host_lower
+        .parse::<std::net::IpAddr>()
+        .map(is_loopback_or_unspecified_ip)
+        .unwrap_or(false)
+}
+
+/// Validate an outbound HTTP(S) URL against Zalo service hosts and local API loopback endpoints.
+pub fn validate_outbound_url(
     url: &str,
-    body: Option<&str>,
-    headers_json: &str,
     local_api_port: Option<u16>,
-) -> Result<(u16, String), String> {
+) -> Result<reqwest::Url, String> {
     let parsed = reqwest::Url::parse(url.trim())
         .map_err(|e| format!("http_request: invalid URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -1086,22 +1145,178 @@ pub(crate) fn http_request_guarded(
         return Err("http_request: URL missing host".to_string());
     };
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
-    if is_blocked_zalo_host(&host_lower) {
+    let bare_host = host_lower.trim_start_matches('[').trim_end_matches(']');
+    if is_blocked_zalo_host(bare_host) {
         return Err(format!(
             "http_request: blocked Zalo service host '{host_lower}'"
         ));
     }
     if let Some(api_port) = local_api_port {
-        let is_loopback = matches!(
-            host_lower.as_str(),
-            "127.0.0.1" | "localhost" | "[::1]" | "::1" | "0.0.0.0"
-        );
-        if is_loopback && parsed.port_or_known_default() == Some(api_port) {
+        if parsed.port_or_known_default() == Some(api_port)
+            && is_loopback_or_unspecified_host(bare_host)
+        {
             return Err(format!(
                 "http_request: blocked local API port {api_port}"
             ));
         }
     }
+    Ok(parsed)
+}
+
+/// Validate an outbound HTTP(S) URL including DNS resolution against local API loopback endpoints.
+pub async fn validate_outbound_url_async(
+    url: &str,
+    local_api_port: Option<u16>,
+) -> Result<reqwest::Url, String> {
+    let parsed = validate_outbound_url(url, local_api_port)?;
+    if let Some(api_port) = local_api_port {
+        if parsed.port_or_known_default() == Some(api_port) {
+            let bare_host = parsed
+                .host_str()
+                .unwrap_or("")
+                .trim_end_matches('.')
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            if bare_host.parse::<std::net::IpAddr>().is_err() {
+                if let Ok(Ok(addrs)) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    tokio::net::lookup_host((bare_host, api_port)),
+                )
+                .await
+                {
+                    for addr in addrs {
+                        if is_loopback_or_unspecified_ip(addr.ip()) {
+                            return Err(format!(
+                                "http_request: blocked local API port {api_port}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// Compute a traversal-safe cache key for a custom plugin sticker item.
+pub fn plugin_sticker_cache_key(plugin_name: &str, pack_id: &str, item_id: &str) -> String {
+    format!(
+        "pstk_{}",
+        crate::crypto::md5_hex(&format!("{plugin_name}:{pack_id}:{item_id}"))
+    )
+}
+
+/// Pure syntactic pre-check for plugin sticker thumbnail/media sources (no disk or DNS I/O).
+pub fn is_valid_plugin_sticker_source_syntax(raw: &str, local_api_port: Option<u16>) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return validate_outbound_url(trimmed, local_api_port).is_ok();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("://") || lower.starts_with("file:") || lower.starts_with("local:") {
+        return false;
+    }
+    if trimmed
+        .split(['/', '\\'])
+        .any(|seg| seg == ".." || seg.eq_ignore_ascii_case("session.json"))
+    {
+        return false;
+    }
+    !Path::new(trimmed)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Resolve a local plugin sticker path strictly inside `plugins_dir`.
+pub fn resolve_plugin_sticker_local_path(
+    plugins_dir: &Path,
+    raw: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty plugin sticker path".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("://") || lower.starts_with("file:") || lower.starts_with("local:") {
+        return Err(
+            "URI schemes like file:// or local:// are not permitted for plugin stickers".to_string(),
+        );
+    }
+    if trimmed
+        .split(['/', '\\'])
+        .any(|seg| seg == ".." || seg.eq_ignore_ascii_case("session.json"))
+    {
+        return Err("invalid plugin sticker path segment".to_string());
+    }
+    let rel = Path::new(trimmed);
+    if rel
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("path traversal '..' is not permitted in plugin sticker path".to_string());
+    }
+    let candidate = if rel.is_absolute() {
+        rel.to_path_buf()
+    } else {
+        plugins_dir.join(rel)
+    };
+    let canon_root = std::fs::canonicalize(plugins_dir)
+        .map_err(|e| format!("plugins directory unavailable: {e}"))?;
+    let canon_file = std::fs::canonicalize(&candidate)
+        .map_err(|e| format!("plugin sticker file not found: {e}"))?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err("plugin sticker path escapes plugins directory".to_string());
+    }
+    if !canon_file.is_file() {
+        return Err("plugin sticker path is not a regular file".to_string());
+    }
+    if canon_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("session.json"))
+    {
+        return Err("access to session.json is forbidden".to_string());
+    }
+    Ok(canon_file)
+}
+
+/// Stream an HTTP response body up to `max_bytes` before buffering or decoding.
+pub(crate) async fn read_bounded_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        return Err(format!("response body exceeds {max_bytes} byte limit"));
+    }
+    let cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("read body failed: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response body exceeds {max_bytes} byte limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+pub(crate) fn http_request_guarded(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    headers_json: &str,
+    local_api_port: Option<u16>,
+) -> Result<(u16, String), String> {
+    validate_outbound_url(url, local_api_port)?;
 
     let http_method = reqwest::Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
         .map_err(|e| format!("http_request: invalid HTTP method: {e}"))?;
@@ -1123,13 +1338,11 @@ pub(crate) fn http_request_guarded(
         }
     }
 
+    let url_owned = url.to_string();
     let body_owned = body.map(str::to_string);
     let run_fut = async move {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| format!("http_request: client error: {e}"))?;
+        let parsed = validate_outbound_url_async(&url_owned, local_api_port).await?;
+        let client = plugin_http_client()?;
         let mut req = client.request(http_method, parsed);
         for (k, v) in header_pairs {
             req = req.header(k, v);
@@ -1144,10 +1357,10 @@ pub(crate) fn http_request_guarded(
             .await
             .map_err(|e| format!("http_request: request failed: {e}"))?;
         let status = resp.status().as_u16();
-        let text = resp
-            .text()
+        let bytes = read_bounded_bytes(resp, MAX_HTTP_RESPONSE_BYTES)
             .await
-            .map_err(|e| format!("http_request: read body failed: {e}"))?;
+            .map_err(|e| format!("http_request: {e}"))?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
         Ok((status, text))
     };
 
@@ -1625,6 +1838,7 @@ pub struct PluginBus {
     dir: PathBuf,
     db_path: Arc<Mutex<String>>,
     local_api_port: Arc<Mutex<Option<u16>>>,
+    reload_lock: Mutex<()>,
     state: Mutex<GlobalPluginState>,
     plugins: Mutex<Vec<LoadedPlugin>>,
     native_plugins: Mutex<Vec<NativePlugin>>,
@@ -1668,6 +1882,7 @@ impl PluginBus {
             dir,
             db_path,
             local_api_port,
+            reload_lock: Mutex::new(()),
             state: Mutex::new(state),
             plugins: Mutex::new(Vec::new()),
             native_plugins: Mutex::new(Vec::new()),
@@ -1700,6 +1915,11 @@ impl PluginBus {
         if let Ok(mut p) = self.local_api_port.lock() {
             *p = port;
         }
+    }
+
+    /// Active local REST/MCP port, if running.
+    pub fn local_api_port(&self) -> Option<u16> {
+        self.local_api_port.lock().ok().and_then(|p| *p)
     }
 
     fn scan_files(&self) -> Vec<(PathBuf, Option<SystemTime>)> {
@@ -1819,6 +2039,7 @@ impl PluginBus {
             outcomes.push((target.path, err, reg_cmds));
         }
 
+        let mut disabled_names = Vec::new();
         if let Ok(mut plugins) = self.plugins.lock() {
             for (path, err, reg_cmds) in outcomes {
                 if let Some(p) = plugins.iter_mut().find(|p| p.path == path) {
@@ -1829,13 +2050,119 @@ impl PluginBus {
                     if let Some(msg) = err {
                         p.errors += 1;
                         p.last_error = msg;
-                        if p.errors >= MAX_CONSECUTIVE_ERRORS {
+                        if !p.error_disabled && p.errors >= MAX_CONSECUTIVE_ERRORS {
                             p.error_disabled = true;
+                            disabled_names.push(p.name.clone());
                         }
                     }
                 }
             }
         }
+        self.cleanup_disabled_plugins(&disabled_names);
+    }
+
+    fn cleanup_plugin_registries(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        if let Ok(mut reg) = self.ui_registry.lock() {
+            for name in names {
+                reg.remove_plugin(name);
+            }
+        }
+        if let Ok(mut reg) = self.sticker_registry.lock() {
+            for name in names {
+                reg.remove_plugin(name);
+            }
+        }
+        if let Ok(mut perms) = self.native_host.sticker_permitted_natives.lock() {
+            for name in names {
+                perms.remove(name);
+            }
+        }
+        if let Ok(mut perms) = self.native_host.net_permitted_natives.lock() {
+            for name in names {
+                perms.remove(name);
+            }
+        }
+    }
+
+    fn cleanup_disabled_plugins(&self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        self.cleanup_plugin_registries(names);
+        self.rebuild_commands();
+    }
+
+    fn cleanup_disabled_plugin(&self, name: &str) {
+        if !name.is_empty() {
+            self.cleanup_disabled_plugins(&[name.to_string()]);
+        }
+    }
+
+    fn apply_rhai_outcomes(&self, outcomes: Vec<RunOutcome>) {
+        if outcomes.is_empty() {
+            return;
+        }
+        let mut disabled_names = Vec::new();
+        if let Ok(mut plugins) = self.plugins.lock() {
+            for outcome in outcomes {
+                if !outcome.ran {
+                    continue;
+                }
+                if let Some(p) = plugins.iter_mut().find(|p| p.path == outcome.path) {
+                    p.runs += 1;
+                    if outcome.ok {
+                        p.errors = 0;
+                        p.last_error.clear();
+                    } else {
+                        p.errors += 1;
+                        p.last_error = outcome.error.unwrap_or_default();
+                        if !p.error_disabled && p.errors >= MAX_CONSECUTIVE_ERRORS {
+                            p.error_disabled = true;
+                            disabled_names.push(p.name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        self.cleanup_disabled_plugins(&disabled_names);
+    }
+
+    fn apply_native_outcomes(&self, outcomes: Vec<(PathBuf, bool, Option<String>)>) {
+        if outcomes.is_empty() {
+            return;
+        }
+        let mut disabled_names = Vec::new();
+        let mut dropped_runtimes = Vec::new();
+        if let Ok(mut natives) = self.native_plugins.lock() {
+            for (manifest_path, ok, err) in outcomes {
+                if let Some(np) = natives
+                    .iter_mut()
+                    .find(|n| n.manifest_path == manifest_path)
+                {
+                    np.runs += 1;
+                    if ok {
+                        np.errors = 0;
+                        np.last_error.clear();
+                    } else {
+                        np.errors += 1;
+                        np.last_error = err.unwrap_or_default();
+                        if !np.error_disabled && np.errors >= MAX_CONSECUTIVE_ERRORS {
+                            np.error_disabled = true;
+                            np.enabled = false;
+                            if let Some(rt) = np.unload() {
+                                dropped_runtimes.push(rt);
+                            }
+                            disabled_names.push(np.name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        drop(dropped_runtimes);
+        self.cleanup_disabled_plugins(&disabled_names);
     }
 
     fn rebuild_commands(&self) {
@@ -1894,57 +2221,63 @@ impl PluginBus {
 
     /// Initial load of every `*.rhai` file and native manifest in the plugins dir.
     pub fn load_all(&self) {
-        if let Ok(mut reg) = self.ui_registry.lock() {
-            reg.clear();
-        }
-        if let Ok(mut reg) = self.sticker_registry.lock() {
-            reg.clear();
-        }
-        if let Ok(mut perms) = self.native_host.sticker_permitted_natives.lock() {
-            perms.clear();
-        }
-        if let Ok(mut perms) = self.native_host.net_permitted_natives.lock() {
-            perms.clear();
-        }
-        let state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
-        let files = self.scan_files();
-        let mut on_load_targets = Vec::new();
+        let on_load_targets;
+        let native_on_load;
+        let native_ui_targets;
+        let mut disabled_names = Vec::new();
         {
-            let mut plugins = match self.plugins.lock() {
-                Ok(p) => p,
-                Err(_) => return,
-            };
-            plugins.clear();
+            let _reload_guard = self.reload_lock.lock();
+            if let Ok(mut reg) = self.ui_registry.lock() {
+                reg.clear();
+            }
+            if let Ok(mut reg) = self.sticker_registry.lock() {
+                reg.clear();
+            }
+            if let Ok(mut perms) = self.native_host.sticker_permitted_natives.lock() {
+                perms.clear();
+            }
+            if let Ok(mut perms) = self.native_host.net_permitted_natives.lock() {
+                perms.clear();
+            }
+            let state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
+            let files = self.scan_files();
+
+            let mut new_plugins = Vec::new();
+            let mut rhai_on_load = Vec::new();
             for (path, _mtime) in files {
-                if plugins.len() >= MAX_PLUGINS {
+                if new_plugins.len() >= MAX_PLUGINS {
                     break;
                 }
                 if let Some(p) = self.load_file(&path, &state) {
                     if p.enabled && !p.error_disabled && p.hooks.on_load && !p.loaded_hook_ran {
-                        on_load_targets.push(RunTarget {
-                            path: p.path.clone(),
-                            name: p.name.clone(),
-                            ast: p.ast.clone(),
-                            compile_error: p.compile_error.clone(),
-                            hooks: p.hooks.clone(),
-                            has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
-                            has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
-                            has_net_perm: p.permissions.contains(&PluginPermission::Net),
-                        });
+                        rhai_on_load.push(RunTarget::from_loaded(&p));
                     }
-                    plugins.push(p);
+                    new_plugins.push(p);
                 }
             }
-        }
-        self.run_on_load_hooks(on_load_targets);
+            on_load_targets = rhai_on_load;
+            let old_plugins = if let Ok(mut plugins) = self.plugins.lock() {
+                std::mem::replace(&mut *plugins, new_plugins)
+            } else {
+                Vec::new()
+            };
+            drop(old_plugins);
 
-        let discovered = self.scan_native_manifests();
-        let mut native_on_load = Vec::new();
-        let mut native_ui_targets = Vec::new();
-        if let Ok(mut natives) = self.native_plugins.lock() {
-            natives.clear();
+            let old_natives = if let Ok(mut natives) = self.native_plugins.lock() {
+                std::mem::take(&mut *natives)
+            } else {
+                Vec::new()
+            };
+            drop(old_natives);
+
+            let discovered = self.scan_native_manifests();
+            let mut new_natives = Vec::new();
+            let mut nat_on_load = Vec::new();
+            let mut nat_ui_targets = Vec::new();
+            let mut sticker_perms = Vec::new();
+            let mut net_perms = Vec::new();
             for mut np in discovered {
-                if natives.len() >= MAX_PLUGINS {
+                if new_natives.len() >= MAX_PLUGINS {
                     break;
                 }
                 let should_enable =
@@ -1955,24 +2288,16 @@ impl PluginBus {
                             np.enabled = true;
                             np.error_disabled = false;
                             if np.permissions.contains(&PluginPermission::Stickers) {
-                                if let Ok(mut perms) =
-                                    self.native_host.sticker_permitted_natives.lock()
-                                {
-                                    perms.insert(np.name.clone());
-                                }
+                                sticker_perms.push(np.name.clone());
                             }
                             if np.permissions.contains(&PluginPermission::Net) {
-                                if let Ok(mut perms) =
-                                    self.native_host.net_permitted_natives.lock()
-                                {
-                                    perms.insert(np.name.clone());
-                                }
+                                net_perms.push(np.name.clone());
                             }
                             if let Some(rt) = np.runtime() {
                                 if np.permissions.contains(&PluginPermission::Ui) {
-                                    native_ui_targets.push((np.name.clone(), rt.clone()));
+                                    nat_ui_targets.push((np.name.clone(), rt.clone()));
                                 }
-                                native_on_load.push((
+                                nat_on_load.push((
                                     np.manifest_path.clone(),
                                     np.name.clone(),
                                     rt,
@@ -1985,12 +2310,30 @@ impl PluginBus {
                             np.errors += 1;
                             np.last_error = e.clone();
                             push_log(&self.logs, &np.name, "error", &e);
+                            disabled_names.push(np.name.clone());
                         }
                     }
                 }
-                natives.push(np);
+                new_natives.push(np);
+            }
+            native_on_load = nat_on_load;
+            native_ui_targets = nat_ui_targets;
+            if let Ok(mut natives) = self.native_plugins.lock() {
+                *natives = new_natives;
+            }
+            if !sticker_perms.is_empty() {
+                if let Ok(mut perms) = self.native_host.sticker_permitted_natives.lock() {
+                    perms.extend(sticker_perms);
+                }
+            }
+            if !net_perms.is_empty() {
+                if let Ok(mut perms) = self.native_host.net_permitted_natives.lock() {
+                    perms.extend(net_perms);
+                }
             }
         }
+        self.cleanup_plugin_registries(&disabled_names);
+        self.run_on_load_hooks(on_load_targets);
         self.run_native_on_load(native_on_load);
         self.collect_native_ui_manifests(native_ui_targets);
         self.rebuild_commands();
@@ -2036,6 +2379,8 @@ impl PluginBus {
             if let Some(ref msg) = err {
                 push_log(&self.logs, &name, "error", msg);
             }
+            let mut disabled_name = None;
+            let mut dropped_rt = None;
             if let Ok(mut natives) = self.native_plugins.lock() {
                 if let Some(np) = natives
                     .iter_mut()
@@ -2045,13 +2390,18 @@ impl PluginBus {
                     if let Some(msg) = err {
                         np.errors += 1;
                         np.last_error = msg;
-                        if np.errors >= MAX_CONSECUTIVE_ERRORS {
+                        if !np.error_disabled && np.errors >= MAX_CONSECUTIVE_ERRORS {
                             np.error_disabled = true;
                             np.enabled = false;
-                            np.unload();
+                            dropped_rt = np.unload();
+                            disabled_name = Some(np.name.clone());
                         }
                     }
                 }
+            }
+            drop(dropped_rt);
+            if let Some(dname) = disabled_name {
+                self.cleanup_disabled_plugin(&dname);
             }
         }
     }
@@ -2068,141 +2418,167 @@ impl PluginBus {
     /// Persist an explicit enable/disable toggle for a loaded plugin.
     pub fn set_plugin_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
         let mut on_load_target = None;
-        let mut found_rhai = false;
-        {
-            let mut plugins = self
-                .plugins
-                .lock()
-                .map_err(|_| "plugins lock poisoned".to_string())?;
-            if let Some(p) = plugins.iter_mut().find(|p| p.name == name) {
-                found_rhai = true;
-                p.enabled = enabled;
-                if enabled {
-                    p.error_disabled = false;
-                    p.errors = 0;
-                    p.last_error.clear();
-                    if p.hooks.on_load && !p.loaded_hook_ran {
-                        on_load_target = Some(RunTarget {
-                            path: p.path.clone(),
-                            name: p.name.clone(),
-                            ast: p.ast.clone(),
-                            compile_error: p.compile_error.clone(),
-                            hooks: p.hooks.clone(),
-                            has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
-                            has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
-                            has_net_perm: p.permissions.contains(&PluginPermission::Net),
-                        });
-                    }
-                } else {
-                    p.loaded_hook_ran = false;
-                }
-            }
-        }
-        if found_rhai {
-            {
-                let mut state = self
-                    .state
-                    .lock()
-                    .map_err(|_| "state lock poisoned".to_string())?;
-                state.set_enabled(name, enabled);
-                state.save(&self.state_dir())?;
-            }
-            if !enabled {
-                if let Ok(mut reg) = self.ui_registry.lock() {
-                    reg.remove_plugin(name);
-                }
-                if let Ok(mut reg) = self.sticker_registry.lock() {
-                    reg.remove_plugin(name);
-                }
-            }
-            if let Some(target) = on_load_target {
-                self.run_on_load_hooks(vec![target]);
-            }
-            self.rebuild_commands();
-            return Ok(());
-        }
-
         let mut native_on_load = Vec::new();
         let mut native_ui_targets = Vec::new();
         {
-            let mut natives = self
-                .native_plugins
+            let _reload_guard = self
+                .reload_lock
                 .lock()
-                .map_err(|_| "native plugins lock poisoned".to_string())?;
-            let Some(np) = natives.iter_mut().find(|p| p.name == name) else {
-                return Err(format!("plugin not found: {name}"));
-            };
+                .map_err(|_| "reload lock poisoned".to_string())?;
+            let mut found_rhai = false;
             {
-                let mut state = self
-                    .state
+                let mut plugins = self
+                    .plugins
                     .lock()
-                    .map_err(|_| "state lock poisoned".to_string())?;
-                state.set_enabled(name, enabled);
-                if enabled {
-                    state.set_native_opted_in(name, true);
+                    .map_err(|_| "plugins lock poisoned".to_string())?;
+                if let Some(p) = plugins.iter_mut().find(|p| p.name == name) {
+                    found_rhai = true;
+                    p.enabled = enabled;
+                    if enabled {
+                        p.error_disabled = false;
+                        p.errors = 0;
+                        p.last_error.clear();
+                        if p.hooks.on_load && !p.loaded_hook_ran {
+                            on_load_target = Some(RunTarget::from_loaded(p));
+                        }
+                    } else {
+                        p.loaded_hook_ran = false;
+                    }
                 }
-                state.save(&self.state_dir())?;
             }
-            if enabled {
-                match np.ensure_loaded(&self.native_host) {
-                    Ok(()) => {
+            if found_rhai {
+                {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .map_err(|_| "state lock poisoned".to_string())?;
+                    state.set_enabled(name, enabled);
+                    state.save(&self.state_dir())?;
+                }
+                if !enabled {
+                    self.cleanup_plugin_registries(&[name.to_string()]);
+                }
+            } else {
+                let (already_loaded, lib_path, abi_version, permissions, manifest_path) = {
+                    let natives = self
+                        .native_plugins
+                        .lock()
+                        .map_err(|_| "native plugins lock poisoned".to_string())?;
+                    let Some(np) = natives.iter().find(|p| p.name == name) else {
+                        return Err(format!("plugin not found: {name}"));
+                    };
+                    (
+                        np.runtime().is_some(),
+                        np.lib_path.clone(),
+                        np.abi_version,
+                        np.permissions.clone(),
+                        np.manifest_path.clone(),
+                    )
+                };
+
+                if enabled {
+                    let loaded_rt = if !already_loaded {
+                        match native::load_native_runtime(
+                            &lib_path,
+                            abi_version,
+                            &self.native_host,
+                        ) {
+                            Ok(rt) => Some(rt),
+                            Err(e) => {
+                                if let Ok(mut natives) = self.native_plugins.lock() {
+                                    if let Some(np) = natives.iter_mut().find(|p| p.name == name) {
+                                        np.enabled = false;
+                                        np.error_disabled = true;
+                                        np.errors += 1;
+                                        np.last_error = e.clone();
+                                    }
+                                }
+                                push_log(&self.logs, name, "error", &e);
+                                self.cleanup_disabled_plugin(name);
+                                return Err(e);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
+                    {
+                        let mut state = self
+                            .state
+                            .lock()
+                            .map_err(|_| "state lock poisoned".to_string())?;
+                        state.set_enabled(name, true);
+                        state.set_native_opted_in(name, true);
+                        if let Err(e) = state.save(&self.state_dir()) {
+                            drop(state);
+                            drop(loaded_rt);
+                            return Err(e);
+                        }
+                    }
+
+                    let rt_opt = {
+                        let mut natives = self
+                            .native_plugins
+                            .lock()
+                            .map_err(|_| "native plugins lock poisoned".to_string())?;
+                        let Some(np) = natives.iter_mut().find(|p| p.name == name) else {
+                            drop(loaded_rt);
+                            return Err(format!("plugin not found: {name}"));
+                        };
+                        if let Some(rt) = loaded_rt {
+                            np.set_runtime(rt);
+                        }
                         np.enabled = true;
                         np.error_disabled = false;
                         np.errors = 0;
                         np.last_error.clear();
-                        if np.permissions.contains(&PluginPermission::Stickers) {
-                            if let Ok(mut perms) =
-                                self.native_host.sticker_permitted_natives.lock()
-                            {
-                                perms.insert(np.name.clone());
-                            }
-                        }
-                        if np.permissions.contains(&PluginPermission::Net) {
-                            if let Ok(mut perms) =
-                                self.native_host.net_permitted_natives.lock()
-                            {
-                                perms.insert(np.name.clone());
-                            }
-                        }
-                        if let Some(rt) = np.runtime() {
-                            if np.permissions.contains(&PluginPermission::Ui) {
-                                native_ui_targets.push((np.name.clone(), rt.clone()));
-                            }
-                            if !np.loaded_hook_ran {
-                                native_on_load.push((
-                                    np.manifest_path.clone(),
-                                    np.name.clone(),
-                                    rt,
-                                ));
-                            }
+                        np.runtime().map(|rt| (rt, np.loaded_hook_ran))
+                    };
+
+                    if permissions.contains(&PluginPermission::Stickers) {
+                        if let Ok(mut perms) = self.native_host.sticker_permitted_natives.lock() {
+                            perms.insert(name.to_string());
                         }
                     }
-                    Err(e) => {
-                        np.enabled = false;
-                        np.error_disabled = true;
-                        np.errors += 1;
-                        np.last_error = e.clone();
-                        push_log(&self.logs, &np.name, "error", &e);
-                        return Err(e);
+                    if permissions.contains(&PluginPermission::Net) {
+                        if let Ok(mut perms) = self.native_host.net_permitted_natives.lock() {
+                            perms.insert(name.to_string());
+                        }
                     }
-                }
-            } else {
-                np.enabled = false;
-                np.loaded_hook_ran = false;
-                np.unload();
-                if let Ok(mut perms) = self.native_host.sticker_permitted_natives.lock() {
-                    perms.remove(name);
-                }
-                if let Ok(mut perms) = self.native_host.net_permitted_natives.lock() {
-                    perms.remove(name);
-                }
-                if let Ok(mut reg) = self.ui_registry.lock() {
-                    reg.remove_plugin(name);
-                }
-                if let Ok(mut reg) = self.sticker_registry.lock() {
-                    reg.remove_plugin(name);
+                    if let Some((rt, loaded_hook_ran)) = rt_opt {
+                        if permissions.contains(&PluginPermission::Ui) {
+                            native_ui_targets.push((name.to_string(), rt.clone()));
+                        }
+                        if !loaded_hook_ran {
+                            native_on_load.push((manifest_path, name.to_string(), rt));
+                        }
+                    }
+                } else {
+                    {
+                        let mut state = self
+                            .state
+                            .lock()
+                            .map_err(|_| "state lock poisoned".to_string())?;
+                        state.set_enabled(name, false);
+                        state.save(&self.state_dir())?;
+                    }
+                    let old_rt = {
+                        let mut natives = self
+                            .native_plugins
+                            .lock()
+                            .map_err(|_| "native plugins lock poisoned".to_string())?;
+                        natives.iter_mut().find(|p| p.name == name).and_then(|np| {
+                            np.enabled = false;
+                            np.unload()
+                        })
+                    };
+                    drop(old_rt);
+                    self.cleanup_plugin_registries(&[name.to_string()]);
                 }
             }
+        }
+        if let Some(target) = on_load_target {
+            self.run_on_load_hooks(vec![target]);
         }
         self.run_native_on_load(native_on_load);
         self.collect_native_ui_manifests(native_ui_targets);
@@ -2213,175 +2589,210 @@ impl PluginBus {
     /// Hot reload: drop removed files, recompile changed/new ones, keep stats
     /// for untouched plugins. Cheap enough to call on every event batch.
     pub fn reload_if_changed(&self) {
-        let files = self.scan_files();
-        let state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
         let mut on_load_targets = Vec::new();
-        let mut removed_or_changed_names: Vec<String> = Vec::new();
+        let mut native_on_load = Vec::new();
+        let mut native_ui_targets = Vec::new();
         let mut changed_any = false;
         {
-            let mut plugins = match self.plugins.lock() {
-                Ok(p) => p,
-                Err(_) => return,
+            let Ok(_reload_guard) = self.reload_lock.lock() else {
+                return;
             };
-            let before_len = plugins.len();
-            plugins.retain(|p| {
-                let keep = files.iter().any(|(fp, _)| *fp == p.path);
-                if !keep {
-                    removed_or_changed_names.push(p.name.clone());
+            let files = self.scan_files();
+            let state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
+            let existing_meta: Vec<(PathBuf, String, Option<SystemTime>, u64)> =
+                match self.plugins.lock() {
+                    Ok(ps) => ps
+                        .iter()
+                        .map(|p| (p.path.clone(), p.name.clone(), p.mtime, p.runs))
+                        .collect(),
+                    Err(_) => return,
+                };
+
+            let mut removed_or_changed_names: Vec<String> = Vec::new();
+            let mut has_removals = false;
+            for (path, name, _, _) in &existing_meta {
+                if !files.iter().any(|(fp, _)| fp == path) {
+                    removed_or_changed_names.push(name.clone());
+                    has_removals = true;
+                    changed_any = true;
                 }
-                keep
-            });
-            if plugins.len() != before_len {
-                changed_any = true;
             }
+
+            let mut prepared_updates: Vec<(PathBuf, Option<LoadedPlugin>)> = Vec::new();
             for (path, mtime) in &files {
-                let existing = plugins.iter().find(|p| p.path == *path);
+                let existing = existing_meta.iter().find(|(ep, _, _, _)| ep == path);
                 let changed = match existing {
-                    Some(p) => p.mtime != *mtime,
+                    Some((_, _, old_mtime, _)) => old_mtime != mtime,
                     None => true,
                 };
                 if !changed {
                     continue;
                 }
-                if let Some(old) = existing {
-                    removed_or_changed_names.push(old.name.clone());
-                }
                 changed_any = true;
-                if let Some(mut p) = self.load_file(path, &state) {
-                    if let Some(old) = existing {
-                        p.runs = old.runs;
+                if let Some((_, old_name, _, _)) = existing {
+                    removed_or_changed_names.push(old_name.clone());
+                }
+                let loaded = self.load_file(path, &state).map(|mut p| {
+                    if let Some((_, _, _, old_runs)) = existing {
+                        p.runs = *old_runs;
                     }
                     if p.enabled && !p.error_disabled && p.hooks.on_load && !p.loaded_hook_ran {
-                        on_load_targets.push(RunTarget {
-                            path: p.path.clone(),
-                            name: p.name.clone(),
-                            ast: p.ast.clone(),
-                            compile_error: p.compile_error.clone(),
-                            hooks: p.hooks.clone(),
-                            has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
-                            has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
-                            has_net_perm: p.permissions.contains(&PluginPermission::Net),
-                        });
+                        on_load_targets.push(RunTarget::from_loaded(&p));
                     }
-                    if let Some(pos) = plugins.iter().position(|q| q.path == *path) {
-                        plugins[pos] = p;
-                    } else if plugins.len() < MAX_PLUGINS {
-                        plugins.push(p);
+                    p
+                });
+                prepared_updates.push((path.clone(), loaded));
+            }
+
+            if has_removals || !prepared_updates.is_empty() {
+                let mut dropped_plugins = Vec::new();
+                if let Ok(mut plugins) = self.plugins.lock() {
+                    let mut i = 0;
+                    while i < plugins.len() {
+                        if !files.iter().any(|(fp, _)| *fp == plugins[i].path) {
+                            dropped_plugins.push(plugins.remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    for (path, loaded_opt) in prepared_updates {
+                        if let Some(p) = loaded_opt {
+                            if let Some(pos) = plugins.iter().position(|q| q.path == path) {
+                                dropped_plugins.push(std::mem::replace(&mut plugins[pos], p));
+                            } else if plugins.len() < MAX_PLUGINS {
+                                plugins.push(p);
+                            }
+                        } else if let Some(pos) = plugins.iter().position(|q| q.path == path) {
+                            dropped_plugins.push(plugins.remove(pos));
+                        }
+                    }
+                }
+                drop(dropped_plugins);
+            }
+            if !removed_or_changed_names.is_empty() {
+                if let Ok(mut reg) = self.ui_registry.lock() {
+                    for name in &removed_or_changed_names {
+                        reg.remove_plugin(name);
+                    }
+                }
+                if let Ok(mut reg) = self.sticker_registry.lock() {
+                    for name in &removed_or_changed_names {
+                        reg.remove_plugin(name);
                     }
                 }
             }
-        }
-        if !removed_or_changed_names.is_empty() {
-            if let Ok(mut reg) = self.ui_registry.lock() {
-                for name in &removed_or_changed_names {
-                    reg.remove_plugin(name);
+
+            let discovered = self.scan_native_manifests();
+            let existing_native_meta: Vec<(PathBuf, String, Option<SystemTime>, u64)> =
+                match self.native_plugins.lock() {
+                    Ok(ns) => ns
+                        .iter()
+                        .map(|n| (n.manifest_path.clone(), n.name.clone(), n.mtime, n.runs))
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+            let mut native_removed_or_changed: Vec<String> = Vec::new();
+            let mut native_removed_or_changed_paths: Vec<PathBuf> = Vec::new();
+            for (mpath, name, _, _) in &existing_native_meta {
+                if !discovered.iter().any(|d| &d.manifest_path == mpath) {
+                    native_removed_or_changed.push(name.clone());
+                    native_removed_or_changed_paths.push(mpath.clone());
+                    changed_any = true;
                 }
             }
-            if let Ok(mut reg) = self.sticker_registry.lock() {
-                for name in &removed_or_changed_names {
-                    reg.remove_plugin(name);
+            let mut native_candidates: Vec<NativePlugin> = Vec::new();
+            for mut d in discovered {
+                let existing = existing_native_meta
+                    .iter()
+                    .find(|(mpath, _, _, _)| *mpath == d.manifest_path);
+                if let Some((_, old_name, old_mtime, old_runs)) = existing {
+                    if *old_mtime == d.mtime {
+                        continue;
+                    }
+                    native_removed_or_changed.push(old_name.clone());
+                    native_removed_or_changed_paths.push(d.manifest_path.clone());
+                    d.runs = *old_runs;
+                }
+                changed_any = true;
+                native_candidates.push(d);
+            }
+
+            if !native_removed_or_changed_paths.is_empty() || !native_candidates.is_empty() {
+                let mut old_natives_to_drop = Vec::new();
+                if let Ok(mut natives) = self.native_plugins.lock() {
+                    let mut i = 0;
+                    while i < natives.len() {
+                        if native_removed_or_changed_paths.contains(&natives[i].manifest_path) {
+                            old_natives_to_drop.push(natives.remove(i));
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                drop(old_natives_to_drop);
+
+                let mut sticker_perms = Vec::new();
+                let mut net_perms = Vec::new();
+                for d in &mut native_candidates {
+                    let should_enable =
+                        state.is_enabled(&d.name, false) && state.is_native_opted_in(&d.name);
+                    if should_enable {
+                        match d.ensure_loaded(&self.native_host) {
+                            Ok(()) => {
+                                d.enabled = true;
+                                d.error_disabled = false;
+                                if d.permissions.contains(&PluginPermission::Stickers) {
+                                    sticker_perms.push(d.name.clone());
+                                }
+                                if d.permissions.contains(&PluginPermission::Net) {
+                                    net_perms.push(d.name.clone());
+                                }
+                                if let Some(rt) = d.runtime() {
+                                    if d.permissions.contains(&PluginPermission::Ui) {
+                                        native_ui_targets.push((d.name.clone(), rt.clone()));
+                                    }
+                                    native_on_load.push((
+                                        d.manifest_path.clone(),
+                                        d.name.clone(),
+                                        rt,
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                d.enabled = false;
+                                d.error_disabled = true;
+                                d.errors += 1;
+                                d.last_error = e.clone();
+                                push_log(&self.logs, &d.name, "error", &e);
+                                native_removed_or_changed.push(d.name.clone());
+                            }
+                        }
+                    }
+                }
+
+                if let Ok(mut natives) = self.native_plugins.lock() {
+                    for d in native_candidates {
+                        if natives.len() < MAX_PLUGINS {
+                            natives.push(d);
+                        }
+                    }
+                }
+                if !native_removed_or_changed.is_empty() {
+                    self.cleanup_plugin_registries(&native_removed_or_changed);
+                }
+                if !sticker_perms.is_empty() {
+                    if let Ok(mut perms) = self.native_host.sticker_permitted_natives.lock() {
+                        perms.extend(sticker_perms);
+                    }
+                }
+                if !net_perms.is_empty() {
+                    if let Ok(mut perms) = self.native_host.net_permitted_natives.lock() {
+                        perms.extend(net_perms);
+                    }
                 }
             }
         }
         self.run_on_load_hooks(on_load_targets);
-
-        let discovered = self.scan_native_manifests();
-        let mut native_on_load = Vec::new();
-        let mut native_ui_targets = Vec::new();
-        let mut native_removed_or_changed = Vec::new();
-        if let Ok(mut natives) = self.native_plugins.lock() {
-            let before_len = natives.len();
-            natives.retain(|n| {
-                let keep = discovered
-                    .iter()
-                    .any(|d| d.manifest_path == n.manifest_path);
-                if !keep {
-                    native_removed_or_changed.push(n.name.clone());
-                }
-                keep
-            });
-            if natives.len() != before_len {
-                changed_any = true;
-            }
-            for mut d in discovered {
-                let existing = natives.iter().find(|n| n.manifest_path == d.manifest_path);
-                if let Some(old) = existing {
-                    if old.mtime == d.mtime {
-                        continue;
-                    }
-                    native_removed_or_changed.push(old.name.clone());
-                    d.runs = old.runs;
-                }
-                changed_any = true;
-                let should_enable =
-                    state.is_enabled(&d.name, false) && state.is_native_opted_in(&d.name);
-                if should_enable {
-                    match d.ensure_loaded(&self.native_host) {
-                        Ok(()) => {
-                            d.enabled = true;
-                            d.error_disabled = false;
-                            if d.permissions.contains(&PluginPermission::Stickers) {
-                                if let Ok(mut perms) =
-                                    self.native_host.sticker_permitted_natives.lock()
-                                {
-                                    perms.insert(d.name.clone());
-                                }
-                            }
-                            if d.permissions.contains(&PluginPermission::Net) {
-                                if let Ok(mut perms) =
-                                    self.native_host.net_permitted_natives.lock()
-                                {
-                                    perms.insert(d.name.clone());
-                                }
-                            }
-                            if let Some(rt) = d.runtime() {
-                                if d.permissions.contains(&PluginPermission::Ui) {
-                                    native_ui_targets.push((d.name.clone(), rt.clone()));
-                                }
-                                native_on_load.push((d.manifest_path.clone(), d.name.clone(), rt));
-                            }
-                        }
-                        Err(e) => {
-                            d.enabled = false;
-                            d.error_disabled = true;
-                            d.errors += 1;
-                            d.last_error = e.clone();
-                            push_log(&self.logs, &d.name, "error", &e);
-                        }
-                    }
-                }
-                if let Some(pos) = natives
-                    .iter()
-                    .position(|n| n.manifest_path == d.manifest_path)
-                {
-                    natives[pos] = d;
-                } else if natives.len() < MAX_PLUGINS {
-                    natives.push(d);
-                }
-            }
-        }
-        if !native_removed_or_changed.is_empty() {
-            if let Ok(mut perms) = self.native_host.sticker_permitted_natives.lock() {
-                for name in &native_removed_or_changed {
-                    perms.remove(name);
-                }
-            }
-            if let Ok(mut perms) = self.native_host.net_permitted_natives.lock() {
-                for name in &native_removed_or_changed {
-                    perms.remove(name);
-                }
-            }
-            if let Ok(mut reg) = self.ui_registry.lock() {
-                for name in &native_removed_or_changed {
-                    reg.remove_plugin(name);
-                }
-            }
-            if let Ok(mut reg) = self.sticker_registry.lock() {
-                for name in &native_removed_or_changed {
-                    reg.remove_plugin(name);
-                }
-            }
-        }
         self.run_native_on_load(native_on_load);
         self.collect_native_ui_manifests(native_ui_targets);
         if changed_any {
@@ -2532,26 +2943,7 @@ impl PluginBus {
                 }
             }
 
-            if let Ok(mut plugins) = self.plugins.lock() {
-                for outcome in outcomes {
-                    if !outcome.ran {
-                        continue;
-                    }
-                    if let Some(p) = plugins.iter_mut().find(|p| p.path == outcome.path) {
-                        p.runs += 1;
-                        if outcome.ok {
-                            p.errors = 0;
-                            p.last_error.clear();
-                        } else {
-                            p.errors += 1;
-                            p.last_error = outcome.error.unwrap_or_default();
-                            if p.errors >= MAX_CONSECUTIVE_ERRORS {
-                                p.error_disabled = true;
-                            }
-                        }
-                    }
-                }
-            }
+            self.apply_rhai_outcomes(outcomes);
         }
 
         let mut native_targets: Vec<(String, PathBuf, Arc<native::NativeRuntime>)> =
@@ -2607,28 +2999,7 @@ impl PluginBus {
                     out.extend(a.drain(..));
                 }
             }
-            if let Ok(mut natives) = self.native_plugins.lock() {
-                for (manifest_path, ok, err) in native_outcomes {
-                    if let Some(np) = natives
-                        .iter_mut()
-                        .find(|n| n.manifest_path == manifest_path)
-                    {
-                        np.runs += 1;
-                        if ok {
-                            np.errors = 0;
-                            np.last_error.clear();
-                        } else {
-                            np.errors += 1;
-                            np.last_error = err.unwrap_or_default();
-                            if np.errors >= MAX_CONSECUTIVE_ERRORS {
-                                np.error_disabled = true;
-                                np.enabled = false;
-                                np.unload();
-                            }
-                        }
-                    }
-                }
-            }
+            self.apply_native_outcomes(native_outcomes);
         }
 
         results
@@ -2820,52 +3191,8 @@ impl PluginBus {
             }
         }
 
-        if !rhai_outcomes.is_empty() {
-            if let Ok(mut plugins) = self.plugins.lock() {
-                for outcome in rhai_outcomes {
-                    if !outcome.ran {
-                        continue;
-                    }
-                    if let Some(p) = plugins.iter_mut().find(|p| p.path == outcome.path) {
-                        p.runs += 1;
-                        if outcome.ok {
-                            p.errors = 0;
-                            p.last_error.clear();
-                        } else {
-                            p.errors += 1;
-                            p.last_error = outcome.error.unwrap_or_default();
-                            if p.errors >= MAX_CONSECUTIVE_ERRORS {
-                                p.error_disabled = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !native_outcomes.is_empty() {
-            if let Ok(mut natives) = self.native_plugins.lock() {
-                for (manifest_path, ok, err) in native_outcomes {
-                    if let Some(np) = natives
-                        .iter_mut()
-                        .find(|n| n.manifest_path == manifest_path)
-                    {
-                        np.runs += 1;
-                        if ok {
-                            np.errors = 0;
-                            np.last_error.clear();
-                        } else {
-                            np.errors += 1;
-                            np.last_error = err.unwrap_or_default();
-                            if np.errors >= MAX_CONSECUTIVE_ERRORS {
-                                np.error_disabled = true;
-                                np.enabled = false;
-                                np.unload();
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        self.apply_rhai_outcomes(rhai_outcomes);
+        self.apply_native_outcomes(native_outcomes);
 
         if let Some(reason) = cancel_reason {
             SendHookResult::Cancel(reason)
@@ -2968,21 +3295,12 @@ impl PluginBus {
                     }
                 };
                 Self::flush_run(&logs, &actions, &self.logs, &self.actions);
-                if let Ok(mut plugins) = self.plugins.lock() {
-                    if let Some(p) = plugins.iter_mut().find(|p| p.path == target.path) {
-                        p.runs += 1;
-                        if let Some(msg) = err {
-                            p.errors += 1;
-                            p.last_error = msg;
-                            if p.errors >= MAX_CONSECUTIVE_ERRORS {
-                                p.error_disabled = true;
-                            }
-                        } else {
-                            p.errors = 0;
-                            p.last_error.clear();
-                        }
-                    }
-                }
+                self.apply_rhai_outcomes(vec![RunOutcome {
+                    path: target.path,
+                    ran: true,
+                    ok: err.is_none(),
+                    error: err,
+                }]);
             }
             return;
         }
@@ -3001,26 +3319,8 @@ impl PluginBus {
                     Some(e)
                 }
             };
-            if let Ok(mut natives) = self.native_plugins.lock() {
-                if let Some(np) = natives
-                    .iter_mut()
-                    .find(|n| n.manifest_path == manifest_path)
-                {
-                    np.runs += 1;
-                    if let Some(msg) = err {
-                        np.errors += 1;
-                        np.last_error = msg;
-                        if np.errors >= MAX_CONSECUTIVE_ERRORS {
-                            np.error_disabled = true;
-                            np.enabled = false;
-                            np.unload();
-                        }
-                    } else {
-                        np.errors = 0;
-                        np.last_error.clear();
-                    }
-                }
-            }
+            let ok = err.is_none();
+            self.apply_native_outcomes(vec![(manifest_path, ok, err)]);
         }
     }
 
@@ -3168,21 +3468,12 @@ impl PluginBus {
                     }
                 };
                 Self::flush_run(&logs, &actions, &self.logs, &self.actions);
-                if let Ok(mut plugins) = self.plugins.lock() {
-                    if let Some(p) = plugins.iter_mut().find(|p| p.path == target.path) {
-                        p.runs += 1;
-                        if let Some(msg) = err {
-                            p.errors += 1;
-                            p.last_error = msg;
-                            if p.errors >= MAX_CONSECUTIVE_ERRORS {
-                                p.error_disabled = true;
-                            }
-                        } else {
-                            p.errors = 0;
-                            p.last_error.clear();
-                        }
-                    }
-                }
+                self.apply_rhai_outcomes(vec![RunOutcome {
+                    path: target.path,
+                    ran: true,
+                    ok: err.is_none(),
+                    error: err,
+                }]);
             }
             return;
         }
@@ -3206,26 +3497,8 @@ impl PluginBus {
                     Some(e)
                 }
             };
-            if let Ok(mut natives) = self.native_plugins.lock() {
-                if let Some(np) = natives
-                    .iter_mut()
-                    .find(|n| n.manifest_path == manifest_path)
-                {
-                    np.runs += 1;
-                    if let Some(msg) = err {
-                        np.errors += 1;
-                        np.last_error = msg;
-                        if np.errors >= MAX_CONSECUTIVE_ERRORS {
-                            np.error_disabled = true;
-                            np.enabled = false;
-                            np.unload();
-                        }
-                    } else {
-                        np.errors = 0;
-                        np.last_error.clear();
-                    }
-                }
-            }
+            let ok = err.is_none();
+            self.apply_native_outcomes(vec![(manifest_path, ok, err)]);
         }
     }
 
@@ -3434,21 +3707,12 @@ impl PluginBus {
                 }
             };
             Self::flush_run(&logs, &actions, &self.logs, &self.actions);
-            if let Ok(mut plugins) = self.plugins.lock() {
-                if let Some(p) = plugins.iter_mut().find(|p| p.path == target.path) {
-                    p.runs += 1;
-                    if let Some(msg) = err {
-                        p.errors += 1;
-                        p.last_error = msg;
-                        if p.errors >= MAX_CONSECUTIVE_ERRORS {
-                            p.error_disabled = true;
-                        }
-                    } else {
-                        p.errors = 0;
-                        p.last_error.clear();
-                    }
-                }
-            }
+            self.apply_rhai_outcomes(vec![RunOutcome {
+                path: target.path,
+                ran: true,
+                ok: err.is_none(),
+                error: err,
+            }]);
             return out;
         }
 
@@ -3490,26 +3754,8 @@ impl PluginBus {
                     (Err(e.clone()), Some(e))
                 }
             };
-            if let Ok(mut natives) = self.native_plugins.lock() {
-                if let Some(np) = natives
-                    .iter_mut()
-                    .find(|n| n.manifest_path == manifest_path)
-                {
-                    np.runs += 1;
-                    if let Some(msg) = err {
-                        np.errors += 1;
-                        np.last_error = msg;
-                        if np.errors >= MAX_CONSECUTIVE_ERRORS {
-                            np.error_disabled = true;
-                            np.enabled = false;
-                            np.unload();
-                        }
-                    } else {
-                        np.errors = 0;
-                        np.last_error.clear();
-                    }
-                }
-            }
+            let ok = err.is_none();
+            self.apply_native_outcomes(vec![(manifest_path, ok, err)]);
             return out;
         }
 
