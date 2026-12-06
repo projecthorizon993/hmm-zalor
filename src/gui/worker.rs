@@ -1557,6 +1557,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                     if let Some(li) = s.login.as_ref() {
                         if !li.uin.is_empty() {
                             crate::account_manager::set_active_uin(&li.uin);
+                            if let Some(b) = crate::plugins::bus() {
+                                b.set_db_path(crate::store::db_path_for_account(&li.uin));
+                            }
                         }
                     }
                     let _ = crate::login::get_server_info(&s).await;
@@ -1584,6 +1587,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                 if let Ok(port_str) = std::env::var("CTDOZLITE_API_PORT") {
                     if let Ok(port) = port_str.parse::<u16>() {
                         if port > 0 {
+                            if let Some(b) = crate::plugins::bus() {
+                                b.set_local_api_port(Some(port));
+                            }
                             let s_api = session.clone();
                             tokio::spawn(async move {
                                 let _ = crate::api_mcp::run_local_http_server(
@@ -2443,6 +2449,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     crate::account_manager::set_active_uin(&uin);
                                     let mut threads = crate::chat::load_threads_cache_for(&uin);
                                     let db_path = crate::store::db_path_for_account(&uin);
+                                    if let Some(b) = crate::plugins::bus() {
+                                        b.set_db_path(db_path.clone());
+                                    }
                                     if let Ok(store) = crate::store::MessageStore::open(&db_path) {
                                         let _ = store.hydrate_threads(&mut threads, 50);
                                     }
@@ -3043,6 +3052,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                             }
                                                         }
                                                         let db_path = crate::store::db_path_for_account(&uin);
+                                                        if let Some(b) = crate::plugins::bus() {
+                                                            b.set_db_path(db_path.clone());
+                                                        }
                                                         crate::store::load_history_into_threads(
                                                             &db_path,
                                                             &mut list,
@@ -6227,6 +6239,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     }
                                                 }
                                                 let db_path = crate::store::db_path_for_account(&uin);
+                                                if let Some(b) = crate::plugins::bus() {
+                                                    b.set_db_path(db_path.clone());
+                                                }
                                                 crate::store::load_history_into_threads(
                                                     &db_path,
                                                     &mut list,

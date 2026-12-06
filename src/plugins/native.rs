@@ -55,6 +55,8 @@ pub(crate) struct NativeHostState {
     pub logs: Arc<Mutex<Vec<String>>>,
     pub sticker_registry: Arc<Mutex<PluginStickerRegistry>>,
     pub sticker_permitted_natives: Arc<Mutex<std::collections::HashSet<String>>>,
+    pub net_permitted_natives: Arc<Mutex<std::collections::HashSet<String>>>,
+    pub local_api_port: Arc<Mutex<Option<u16>>>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -905,11 +907,11 @@ unsafe extern "C" fn host_get_messages(
 }
 
 unsafe extern "C" fn host_http_request(
-    _host_ctx: *const c_void,
-    _plugin_id_ptr: *const u8,
-    _plugin_id_len: usize,
-    _req_json_ptr: *const u8,
-    _req_json_len: usize,
+    host_ctx: *const c_void,
+    plugin_id_ptr: *const u8,
+    plugin_id_len: usize,
+    req_json_ptr: *const u8,
+    req_json_len: usize,
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> i32 {
@@ -917,5 +919,57 @@ unsafe extern "C" fn host_http_request(
         *out_ptr = std::ptr::null_mut();
         *out_len = 0;
     }
-    CTDOZ_ABI_ERR_PERMISSION
+    let Some(state) = host_state_from_ctx(host_ctx) else {
+        return CTDOZ_ABI_ERR_INVALID;
+    };
+    let Some(plugin_id) = str_from_raw(plugin_id_ptr, plugin_id_len) else {
+        return CTDOZ_ABI_ERR_INVALID;
+    };
+    if plugin_id.trim().is_empty() {
+        return CTDOZ_ABI_ERR_INVALID;
+    }
+    let allowed = state
+        .net_permitted_natives
+        .lock()
+        .map(|perms| perms.contains(plugin_id))
+        .unwrap_or(false);
+    if !allowed {
+        return CTDOZ_ABI_ERR_PERMISSION;
+    }
+    let Some(req_raw) = str_from_raw(req_json_ptr, req_json_len) else {
+        return CTDOZ_ABI_ERR_INVALID;
+    };
+    let Ok(req) = serde_json::from_str::<serde_json::Value>(req_raw) else {
+        return CTDOZ_ABI_ERR_INVALID;
+    };
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("GET");
+    let url = req.get("url").and_then(|v| v.as_str()).unwrap_or("");
+    if url.trim().is_empty() {
+        return CTDOZ_ABI_ERR_INVALID;
+    }
+    let body = req.get("body").and_then(|v| v.as_str());
+    let headers_json = match req.get("headers") {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(v) if v.is_object() => v.to_string(),
+        _ => String::new(),
+    };
+    let local_api_port = state.local_api_port.lock().ok().and_then(|p| *p);
+    match crate::plugins::http_request_guarded(method, url, body, &headers_json, local_api_port) {
+        Ok((status, resp_body)) => {
+            let serialized = serde_json::json!({
+                "status": status,
+                "body": resp_body,
+            })
+            .to_string();
+            write_raw_bytes(serialized.as_bytes(), out_ptr, out_len)
+        }
+        Err(e) => {
+            push_log(&state.logs, plugin_id, "error", &e);
+            if e.contains("blocked") || e.contains("only http and https") {
+                CTDOZ_ABI_ERR_PERMISSION
+            } else {
+                CTDOZ_ABI_ERR_INTERNAL
+            }
+        }
+    }
 }

@@ -54,6 +54,7 @@ pub struct PluginEvent {
     pub command: String,
     pub args: String,
     pub action_id: String,
+    pub route: String,
     pub call_state: String,
     pub call_id: String,
     pub peer_id: String,
@@ -122,6 +123,7 @@ impl PluginEvent {
         m.insert("command".into(), Dynamic::from(self.command.clone()));
         m.insert("args".into(), Dynamic::from(self.args.clone()));
         m.insert("action_id".into(), Dynamic::from(self.action_id.clone()));
+        m.insert("route".into(), Dynamic::from(self.route.clone()));
         m.insert("call_state".into(), Dynamic::from(self.call_state.clone()));
         m.insert("call_id".into(), Dynamic::from(self.call_id.clone()));
         m.insert("peer_id".into(), Dynamic::from(self.peer_id.clone()));
@@ -149,6 +151,7 @@ impl PluginEvent {
             "command": self.command,
             "args": self.args,
             "action_id": self.action_id,
+            "route": self.route,
             "call_state": self.call_state,
             "call_id": self.call_id,
             "peer_id": self.peer_id,
@@ -869,6 +872,7 @@ struct RunTarget {
     hooks: LifecycleHooks,
     has_ui_perm: bool,
     has_stickers_perm: bool,
+    has_net_perm: bool,
 }
 
 struct RunOutcome {
@@ -1041,11 +1045,163 @@ fn build_compile_engine() -> Engine {
     engine
 }
 
+fn is_blocked_zalo_host(host_lower: &str) -> bool {
+    let endpoint_urls = crate::endpoints::SERVICE_MAP_V3
+        .iter()
+        .map(|(_, url)| *url)
+        .chain([
+            crate::endpoints::CONVERS_CTL,
+            crate::endpoints::MSG_CHAT,
+            crate::endpoints::AUTH,
+            crate::endpoints::WPA_CHAT,
+            crate::endpoints::GROUP_BOARD,
+            crate::endpoints::FRIEND_BOARD,
+            crate::endpoints::BOARD,
+        ]);
+    for ep in endpoint_urls {
+        if let Ok(parsed) = reqwest::Url::parse(ep) {
+            if let Some(ep_host) = parsed.host_str() {
+                if ep_host.eq_ignore_ascii_case(host_lower) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn http_request_guarded(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    headers_json: &str,
+    local_api_port: Option<u16>,
+) -> Result<(u16, String), String> {
+    let parsed = reqwest::Url::parse(url.trim())
+        .map_err(|e| format!("http_request: invalid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("http_request: only http and https URLs are allowed".to_string());
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("http_request: URL missing host".to_string());
+    };
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if is_blocked_zalo_host(&host_lower) {
+        return Err(format!(
+            "http_request: blocked Zalo service host '{host_lower}'"
+        ));
+    }
+    if let Some(api_port) = local_api_port {
+        let is_loopback = matches!(
+            host_lower.as_str(),
+            "127.0.0.1" | "localhost" | "[::1]" | "::1" | "0.0.0.0"
+        );
+        if is_loopback && parsed.port_or_known_default() == Some(api_port) {
+            return Err(format!(
+                "http_request: blocked local API port {api_port}"
+            ));
+        }
+    }
+
+    let http_method = reqwest::Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
+        .map_err(|e| format!("http_request: invalid HTTP method: {e}"))?;
+
+    let mut header_pairs: Vec<(String, String)> = Vec::new();
+    let hdr_trimmed = headers_json.trim();
+    if !hdr_trimmed.is_empty() {
+        let val: serde_json::Value = serde_json::from_str(hdr_trimmed)
+            .map_err(|e| format!("http_request: invalid headers JSON: {e}"))?;
+        let Some(obj) = val.as_object() else {
+            return Err("http_request: headers JSON must be an object".to_string());
+        };
+        for (k, v) in obj {
+            if let Some(s) = v.as_str() {
+                header_pairs.push((k.clone(), s.to_string()));
+            } else if !v.is_null() {
+                header_pairs.push((k.clone(), v.to_string()));
+            }
+        }
+    }
+
+    let body_owned = body.map(str::to_string);
+    let run_fut = async move {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| format!("http_request: client error: {e}"))?;
+        let mut req = client.request(http_method, parsed);
+        for (k, v) in header_pairs {
+            req = req.header(k, v);
+        }
+        if let Some(b) = body_owned {
+            if !b.is_empty() {
+                req = req.body(b);
+            }
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("http_request: request failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("http_request: read body failed: {e}"))?;
+        Ok((status, text))
+    };
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if matches!(
+            handle.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        ) {
+            tokio::task::block_in_place(|| handle.block_on(run_fut))
+        } else {
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("http_request: runtime error: {e}"))?;
+                rt.block_on(run_fut)
+            })
+            .join()
+            .map_err(|_| "http_request: worker thread panicked".to_string())?
+        }
+    } else {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("http_request: runtime error: {e}"))?;
+            rt.block_on(run_fut)
+        })
+        .join()
+        .map_err(|_| "http_request: worker thread panicked".to_string())?
+    }
+}
+
+fn rhai_http_err(msg: String) -> Box<rhai::EvalAltResult> {
+    Box::new(rhai::EvalAltResult::ErrorRuntime(
+        msg.into(),
+        rhai::Position::NONE,
+    ))
+}
+
+fn rhai_http_result_map(status: u16, body: String) -> Map {
+    let mut map = Map::new();
+    map.insert("status".into(), Dynamic::from(status as i64));
+    map.insert("body".into(), Dynamic::from(body));
+    map
+}
+
 /// Build the sandboxed per-plugin engine. Host functions only touch the action
 /// outbox, the log ring, and the local SQLite store through the bus db path.
+#[allow(clippy::too_many_arguments)]
 fn build_engine(
     plugin_name: &str,
     db_path: Arc<Mutex<String>>,
+    local_api_port: Arc<Mutex<Option<u16>>>,
     actions: Arc<Mutex<Vec<PluginAction>>>,
     logs: Arc<Mutex<Vec<String>>>,
     commands_out: Option<Arc<Mutex<Vec<String>>>>,
@@ -1053,6 +1209,7 @@ fn build_engine(
     sticker_registry: Arc<Mutex<PluginStickerRegistry>>,
     has_ui_perm: bool,
     has_stickers_perm: bool,
+    has_net_perm: bool,
 ) -> Engine {
     let mut engine = build_compile_engine();
     engine.set_max_operations(MAX_OPERATIONS);
@@ -1421,6 +1578,44 @@ fn build_engine(
             false
         });
     }
+    {
+        let api_port = local_api_port.clone();
+        engine.register_fn(
+            "http_get",
+            move |url: &str, headers_json: &str| -> Result<Map, Box<rhai::EvalAltResult>> {
+                if !has_net_perm {
+                    return Err(rhai_http_err(
+                        "permission denied: net permission required".to_string(),
+                    ));
+                }
+                let port = api_port.lock().ok().and_then(|p| *p);
+                let (status, body) = http_request_guarded("GET", url, None, headers_json, port)
+                    .map_err(rhai_http_err)?;
+                Ok(rhai_http_result_map(status, body))
+            },
+        );
+    }
+    {
+        let api_port = local_api_port;
+        engine.register_fn(
+            "http_post",
+            move |url: &str,
+                  body: &str,
+                  headers_json: &str|
+                  -> Result<Map, Box<rhai::EvalAltResult>> {
+                if !has_net_perm {
+                    return Err(rhai_http_err(
+                        "permission denied: net permission required".to_string(),
+                    ));
+                }
+                let port = api_port.lock().ok().and_then(|p| *p);
+                let (status, resp_body) =
+                    http_request_guarded("POST", url, Some(body), headers_json, port)
+                        .map_err(rhai_http_err)?;
+                Ok(rhai_http_result_map(status, resp_body))
+            },
+        );
+    }
     engine
 }
 
@@ -1429,6 +1624,7 @@ fn build_engine(
 pub struct PluginBus {
     dir: PathBuf,
     db_path: Arc<Mutex<String>>,
+    local_api_port: Arc<Mutex<Option<u16>>>,
     state: Mutex<GlobalPluginState>,
     plugins: Mutex<Vec<LoadedPlugin>>,
     native_plugins: Mutex<Vec<NativePlugin>>,
@@ -1457,16 +1653,21 @@ impl PluginBus {
         let logs = Arc::new(Mutex::new(Vec::new()));
         let sticker_registry = Arc::new(Mutex::new(PluginStickerRegistry::default()));
         let sticker_permitted_natives = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let net_permitted_natives = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let local_api_port = Arc::new(Mutex::new(None));
         let native_host = Arc::new(NativeHostState {
             db_path: db_path.clone(),
             actions: actions.clone(),
             logs: logs.clone(),
             sticker_registry: sticker_registry.clone(),
-            sticker_permitted_natives: sticker_permitted_natives.clone(),
+            sticker_permitted_natives,
+            net_permitted_natives,
+            local_api_port: local_api_port.clone(),
         });
         Self {
             dir,
             db_path,
+            local_api_port,
             state: Mutex::new(state),
             plugins: Mutex::new(Vec::new()),
             native_plugins: Mutex::new(Vec::new()),
@@ -1491,6 +1692,13 @@ impl PluginBus {
     pub fn set_db_path(&self, p: String) {
         if let Ok(mut d) = self.db_path.lock() {
             *d = p;
+        }
+    }
+
+    /// Record the active local REST/MCP port so `net` plugins cannot call back into it.
+    pub fn set_local_api_port(&self, port: Option<u16>) {
+        if let Ok(mut p) = self.local_api_port.lock() {
+            *p = port;
         }
     }
 
@@ -1586,6 +1794,7 @@ impl PluginBus {
             let engine = build_engine(
                 &target.name,
                 db,
+                self.local_api_port.clone(),
                 actions.clone(),
                 logs.clone(),
                 Some(cmds_out.clone()),
@@ -1593,6 +1802,7 @@ impl PluginBus {
                 self.sticker_registry.clone(),
                 target.has_ui_perm,
                 target.has_stickers_perm,
+                target.has_net_perm,
             );
             let mut scope = Scope::new();
             scope.push("plugin_name", target.name.clone());
@@ -1693,6 +1903,9 @@ impl PluginBus {
         if let Ok(mut perms) = self.native_host.sticker_permitted_natives.lock() {
             perms.clear();
         }
+        if let Ok(mut perms) = self.native_host.net_permitted_natives.lock() {
+            perms.clear();
+        }
         let state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
         let files = self.scan_files();
         let mut on_load_targets = Vec::new();
@@ -1716,6 +1929,7 @@ impl PluginBus {
                             hooks: p.hooks.clone(),
                             has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
                             has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
+                            has_net_perm: p.permissions.contains(&PluginPermission::Net),
                         });
                     }
                     plugins.push(p);
@@ -1743,6 +1957,13 @@ impl PluginBus {
                             if np.permissions.contains(&PluginPermission::Stickers) {
                                 if let Ok(mut perms) =
                                     self.native_host.sticker_permitted_natives.lock()
+                                {
+                                    perms.insert(np.name.clone());
+                                }
+                            }
+                            if np.permissions.contains(&PluginPermission::Net) {
+                                if let Ok(mut perms) =
+                                    self.native_host.net_permitted_natives.lock()
                                 {
                                     perms.insert(np.name.clone());
                                 }
@@ -1869,6 +2090,7 @@ impl PluginBus {
                             hooks: p.hooks.clone(),
                             has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
                             has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
+                            has_net_perm: p.permissions.contains(&PluginPermission::Net),
                         });
                     }
                 } else {
@@ -1935,6 +2157,13 @@ impl PluginBus {
                                 perms.insert(np.name.clone());
                             }
                         }
+                        if np.permissions.contains(&PluginPermission::Net) {
+                            if let Ok(mut perms) =
+                                self.native_host.net_permitted_natives.lock()
+                            {
+                                perms.insert(np.name.clone());
+                            }
+                        }
                         if let Some(rt) = np.runtime() {
                             if np.permissions.contains(&PluginPermission::Ui) {
                                 native_ui_targets.push((np.name.clone(), rt.clone()));
@@ -1962,6 +2191,9 @@ impl PluginBus {
                 np.loaded_hook_ran = false;
                 np.unload();
                 if let Ok(mut perms) = self.native_host.sticker_permitted_natives.lock() {
+                    perms.remove(name);
+                }
+                if let Ok(mut perms) = self.native_host.net_permitted_natives.lock() {
                     perms.remove(name);
                 }
                 if let Ok(mut reg) = self.ui_registry.lock() {
@@ -2028,6 +2260,7 @@ impl PluginBus {
                             hooks: p.hooks.clone(),
                             has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
                             has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
+                            has_net_perm: p.permissions.contains(&PluginPermission::Net),
                         });
                     }
                     if let Some(pos) = plugins.iter().position(|q| q.path == *path) {
@@ -2094,6 +2327,13 @@ impl PluginBus {
                                     perms.insert(d.name.clone());
                                 }
                             }
+                            if d.permissions.contains(&PluginPermission::Net) {
+                                if let Ok(mut perms) =
+                                    self.native_host.net_permitted_natives.lock()
+                                {
+                                    perms.insert(d.name.clone());
+                                }
+                            }
                             if let Some(rt) = d.runtime() {
                                 if d.permissions.contains(&PluginPermission::Ui) {
                                     native_ui_targets.push((d.name.clone(), rt.clone()));
@@ -2122,6 +2362,11 @@ impl PluginBus {
         }
         if !native_removed_or_changed.is_empty() {
             if let Ok(mut perms) = self.native_host.sticker_permitted_natives.lock() {
+                for name in &native_removed_or_changed {
+                    perms.remove(name);
+                }
+            }
+            if let Ok(mut perms) = self.native_host.net_permitted_natives.lock() {
                 for name in &native_removed_or_changed {
                     perms.remove(name);
                 }
@@ -2188,6 +2433,7 @@ impl PluginBus {
                     hooks: p.hooks.clone(),
                     has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
                     has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
+                    has_net_perm: p.permissions.contains(&PluginPermission::Net),
                 })
                 .collect(),
             Err(_) => return Vec::new(),
@@ -2228,6 +2474,7 @@ impl PluginBus {
                 let engine = build_engine(
                     &target.name,
                     db,
+                    self.local_api_port.clone(),
                     actions.clone(),
                     logs.clone(),
                     None,
@@ -2235,6 +2482,7 @@ impl PluginBus {
                     self.sticker_registry.clone(),
                     target.has_ui_perm,
                     target.has_stickers_perm,
+                    target.has_net_perm,
                 );
                 let mut scope = Scope::new();
                 scope.push("ev", Dynamic::from(ev_map.clone()));
@@ -2420,6 +2668,7 @@ impl PluginBus {
                         hooks: p.hooks.clone(),
                         has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
                         has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
+                        has_net_perm: p.permissions.contains(&PluginPermission::Net),
                     }));
                 }
             }
@@ -2482,6 +2731,7 @@ impl PluginBus {
                     let engine = build_engine(
                         &t.name,
                         db,
+                        self.local_api_port.clone(),
                         actions.clone(),
                         logs.clone(),
                         None,
@@ -2489,6 +2739,7 @@ impl PluginBus {
                         self.sticker_registry.clone(),
                         t.has_ui_perm,
                         t.has_stickers_perm,
+                        t.has_net_perm,
                     );
                     let ev_map = ev.to_map();
                     let mut scope = Scope::new();
@@ -2676,6 +2927,7 @@ impl PluginBus {
                     hooks: p.hooks.clone(),
                     has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
                     has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
+                    has_net_perm: p.permissions.contains(&PluginPermission::Net),
                 })
         });
         if let Some(target) = rhai_target {
@@ -2687,6 +2939,7 @@ impl PluginBus {
                 let engine = build_engine(
                     &target.name,
                     db,
+                    self.local_api_port.clone(),
                     actions.clone(),
                     logs.clone(),
                     None,
@@ -2694,6 +2947,7 @@ impl PluginBus {
                     self.sticker_registry.clone(),
                     target.has_ui_perm,
                     target.has_stickers_perm,
+                    target.has_net_perm,
                 );
                 let ev_map = ev.to_map();
                 let mut scope = Scope::new();
@@ -2873,6 +3127,7 @@ impl PluginBus {
                     hooks: p.hooks.clone(),
                     has_ui_perm: true,
                     has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
+                    has_net_perm: p.permissions.contains(&PluginPermission::Net),
                 })
         });
         if let Some(target) = rhai_target {
@@ -2884,6 +3139,7 @@ impl PluginBus {
                 let engine = build_engine(
                     &target.name,
                     db,
+                    self.local_api_port.clone(),
                     actions.clone(),
                     logs.clone(),
                     None,
@@ -2891,6 +3147,7 @@ impl PluginBus {
                     self.sticker_registry.clone(),
                     target.has_ui_perm,
                     target.has_stickers_perm,
+                    target.has_net_perm,
                 );
                 let ev_map = ev.to_map();
                 let mut scope = Scope::new();
@@ -3085,6 +3342,198 @@ impl PluginBus {
             Err(_) => Vec::new(),
         }
     }
+
+    /// Invoke an `integration`-permitted plugin's `on_api` handler for `POST /api/v1/plugins/ext/{id}/{route}`.
+    pub fn call_api_route(
+        &self,
+        plugin_id: &str,
+        route: &str,
+        body: &str,
+    ) -> Result<(u16, String), String> {
+        self.reload_if_changed();
+        let ev = PluginEvent {
+            kind: "api".into(),
+            route: route.to_string(),
+            text: body.to_string(),
+            ..Default::default()
+        };
+
+        let rhai_lookup: Option<Result<RunTarget, String>> =
+            self.plugins.lock().ok().and_then(|ps| {
+                ps.iter().find(|p| p.name == plugin_id).map(|p| {
+                    if !p.enabled || p.error_disabled {
+                        return Err(format!("Plugin '{plugin_id}' is disabled"));
+                    }
+                    if !p.permissions.contains(&PluginPermission::Integration) {
+                        return Err(format!(
+                            "Plugin '{plugin_id}' lacks integration permission"
+                        ));
+                    }
+                    if !p.hooks.on_api {
+                        return Err(format!("Plugin '{plugin_id}' has no on_api handler"));
+                    }
+                    Ok(RunTarget {
+                        path: p.path.clone(),
+                        name: p.name.clone(),
+                        ast: p.ast.clone(),
+                        compile_error: p.compile_error.clone(),
+                        hooks: p.hooks.clone(),
+                        has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
+                        has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
+                        has_net_perm: p.permissions.contains(&PluginPermission::Net),
+                    })
+                })
+            });
+
+        if let Some(res) = rhai_lookup {
+            let target = res?;
+            let ast = target.ast.ok_or_else(|| {
+                target
+                    .compile_error
+                    .clone()
+                    .unwrap_or_else(|| "compile: unknown error".to_string())
+            })?;
+            let db_path = self.db_path.lock().map(|d| d.clone()).unwrap_or_default();
+            let actions: Arc<Mutex<Vec<PluginAction>>> = Arc::new(Mutex::new(Vec::new()));
+            let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let db = Arc::new(Mutex::new(db_path));
+            let engine = build_engine(
+                &target.name,
+                db,
+                self.local_api_port.clone(),
+                actions.clone(),
+                logs.clone(),
+                None,
+                self.ui_registry.clone(),
+                self.sticker_registry.clone(),
+                target.has_ui_perm,
+                target.has_stickers_perm,
+                target.has_net_perm,
+            );
+            let ev_map = ev.to_map();
+            let mut scope = Scope::new();
+            scope.push("ev", Dynamic::from(ev_map.clone()));
+            scope.push("plugin_name", target.name.clone());
+            let call_res =
+                engine.call_fn::<Dynamic>(&mut scope, &ast, "on_api", (Dynamic::from(ev_map),));
+            let (out, err) = match call_res {
+                Ok(val) => {
+                    let parsed = if val.is_unit() {
+                        (200, "{}".to_string())
+                    } else if val.is_string() {
+                        (200, val.into_string().unwrap_or_default())
+                    } else {
+                        extract_api_status_body(dynamic_to_json(val))
+                    };
+                    (Ok(parsed), None)
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    push_log(&logs, &target.name, "error", &msg);
+                    (Err(msg.clone()), Some(msg))
+                }
+            };
+            Self::flush_run(&logs, &actions, &self.logs, &self.actions);
+            if let Ok(mut plugins) = self.plugins.lock() {
+                if let Some(p) = plugins.iter_mut().find(|p| p.path == target.path) {
+                    p.runs += 1;
+                    if let Some(msg) = err {
+                        p.errors += 1;
+                        p.last_error = msg;
+                        if p.errors >= MAX_CONSECUTIVE_ERRORS {
+                            p.error_disabled = true;
+                        }
+                    } else {
+                        p.errors = 0;
+                        p.last_error.clear();
+                    }
+                }
+            }
+            return out;
+        }
+
+        let native_lookup: Option<Result<(PathBuf, Arc<native::NativeRuntime>), String>> =
+            self.native_plugins.lock().ok().and_then(|ns| {
+                ns.iter().find(|n| n.name == plugin_id).map(|n| {
+                    if !n.enabled || n.error_disabled {
+                        return Err(format!("Plugin '{plugin_id}' is disabled"));
+                    }
+                    if !n.permissions.contains(&PluginPermission::Integration) {
+                        return Err(format!(
+                            "Plugin '{plugin_id}' lacks integration permission"
+                        ));
+                    }
+                    let rt = n
+                        .runtime()
+                        .ok_or_else(|| format!("Plugin '{plugin_id}' is not loaded"))?;
+                    Ok((n.manifest_path.clone(), rt))
+                })
+            });
+
+        if let Some(res) = native_lookup {
+            let (manifest_path, rt) = res?;
+            let call_res = rt.call_event(&ev.to_json_string());
+            let (out, err) = match call_res {
+                Ok(raw) => {
+                    let trimmed = raw.trim();
+                    let parsed = if trimmed.is_empty() {
+                        (200, "{}".to_string())
+                    } else if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                        extract_api_status_body(val)
+                    } else {
+                        (200, trimmed.to_string())
+                    };
+                    (Ok(parsed), None)
+                }
+                Err(e) => {
+                    push_log(&self.logs, plugin_id, "error", &e);
+                    (Err(e.clone()), Some(e))
+                }
+            };
+            if let Ok(mut natives) = self.native_plugins.lock() {
+                if let Some(np) = natives
+                    .iter_mut()
+                    .find(|n| n.manifest_path == manifest_path)
+                {
+                    np.runs += 1;
+                    if let Some(msg) = err {
+                        np.errors += 1;
+                        np.last_error = msg;
+                        if np.errors >= MAX_CONSECUTIVE_ERRORS {
+                            np.error_disabled = true;
+                            np.enabled = false;
+                            np.unload();
+                        }
+                    } else {
+                        np.errors = 0;
+                        np.last_error.clear();
+                    }
+                }
+            }
+            return out;
+        }
+
+        Err(format!("Plugin '{plugin_id}' not found"))
+    }
+}
+
+fn extract_api_status_body(val: serde_json::Value) -> (u16, String) {
+    if let Some(obj) = val.as_object() {
+        if let Some(status) = obj
+            .get("status")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&s| (100..=599).contains(&s))
+        {
+            let body = match obj.get("body") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+                None => val.to_string(),
+            };
+            return (status, body);
+        }
+    }
+    (200, val.to_string())
 }
 
 static BUS: OnceLock<Arc<PluginBus>> = OnceLock::new();

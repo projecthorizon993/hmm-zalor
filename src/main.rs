@@ -367,6 +367,9 @@ fn main() -> Result<()> {
     if let Some(port) = api_port {
         account_manager::set_active_uin(&cli_uin);
         if args.iter().any(|a| a == "--api-only") {
+            if let Some(b) = plugins::bus() {
+                b.set_local_api_port(Some(port));
+            }
             let shared = std::sync::Arc::new(tokio::sync::Mutex::new(s));
             println!("🌐 REST API & MCP HTTP server đang lắng nghe tại http://127.0.0.1:{port}/api/v1/status");
             return run_async(api_mcp::run_local_http_server(shared, port, cli_db));
@@ -464,6 +467,9 @@ fn main() -> Result<()> {
 
     run_async(async move {
     if let Some(port) = api_port {
+        if let Some(b) = plugins::bus() {
+            b.set_local_api_port(Some(port));
+        }
         let shared = std::sync::Arc::new(tokio::sync::Mutex::new(s.clone()));
         println!("🌐 REST API & MCP HTTP server đang lắng nghe tại http://127.0.0.1:{port}/api/v1/status");
         let api_db = cli_db.clone();

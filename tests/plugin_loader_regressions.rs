@@ -671,3 +671,82 @@ fn on_load() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn net_blocks_zalo_and_local_api_without_stalling_bus() {
+    let dir = sandbox();
+    fs::write(
+        dir.join("net_guard.rhai"),
+        r#"# @plugin name=net_guard version=1.0.0 permissions=net,messages
+fn on_message(ev) {
+    if ev.text == "zalo" {
+        return http_get("https://tt-chat3-wpa.chat.zalo.me/api/test", "{}");
+    }
+    if ev.text == "local" {
+        return http_get("http://127.0.0.1:19765/api/v1/status", "{}");
+    }
+    if ev.text == "slow" {
+        let i = 0;
+        while i < 50000 {
+            i += 1;
+        }
+        return "done";
+    }
+    "ok"
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("net_denied.rhai"),
+        r#"# @plugin name=net_denied version=1.0.0 permissions=messages
+fn on_message(ev) {
+    if ev.text == "denied" {
+        return http_get("http://127.0.0.1:19999/webhook", "{}");
+    }
+    "ok"
+}
+"#,
+    )
+    .unwrap();
+
+    let bus = std::sync::Arc::new(PluginBus::new(dir.clone(), String::new()));
+    bus.set_local_api_port(Some(19765));
+    bus.load_all();
+
+    let t = thread();
+    let mut msg = incoming_msg();
+
+    msg.text = "zalo".into();
+    bus.emit(&PluginEvent::message(&t, &msg));
+    let snap = bus.snapshot();
+    let guard_info = snap.iter().find(|p| p.name == "net_guard").unwrap();
+    assert_eq!(guard_info.errors, 1);
+    assert!(guard_info.last_error.contains("blocked Zalo service host"));
+
+    msg.text = "local".into();
+    bus.emit(&PluginEvent::message(&t, &msg));
+    let snap = bus.snapshot();
+    let guard_info = snap.iter().find(|p| p.name == "net_guard").unwrap();
+    assert_eq!(guard_info.errors, 2);
+    assert!(guard_info.last_error.contains("blocked local API port 19765"));
+
+    msg.text = "denied".into();
+    bus.emit(&PluginEvent::message(&t, &msg));
+    let snap = bus.snapshot();
+    let denied_info = snap.iter().find(|p| p.name == "net_denied").unwrap();
+    assert_eq!(denied_info.errors, 1);
+    assert!(denied_info.last_error.contains("net permission required"));
+
+    msg.text = "slow".into();
+    let slow_ev = PluginEvent::message(&t, &msg);
+    let bus_bg = std::sync::Arc::clone(&bus);
+    let handle = std::thread::spawn(move || {
+        bus_bg.emit(&slow_ev);
+    });
+    let snap_while_running = bus.snapshot();
+    assert!(snap_while_running.iter().any(|p| p.name == "net_guard"));
+    handle.join().unwrap();
+
+    let _ = fs::remove_dir_all(&dir);
+}

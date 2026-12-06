@@ -342,6 +342,57 @@ pub async fn handle_mcp_request_bound(
                             },
                             "required": ["action"]
                         }
+                    },
+                    {
+                        "name": "list_plugins",
+                        "description": "Liệt kê các plugin đã nạp cùng trạng thái bật/tắt, quyền và số lần chạy",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {}
+                        }
+                    },
+                    {
+                        "name": "toggle_plugin",
+                        "description": "Bật hoặc tắt một plugin theo ID/tên",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "plugin_id": { "type": "string", "description": "Tên/ID của plugin" },
+                                "enabled": { "type": "boolean", "description": "true để bật, false để tắt" }
+                            },
+                            "required": ["plugin_id", "enabled"]
+                        }
+                    },
+                    {
+                        "name": "reload_plugins",
+                        "description": "Nạp lại toàn bộ plugin từ thư mục plugins",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {}
+                        }
+                    },
+                    {
+                        "name": "plugin_logs",
+                        "description": "Đọc các dòng log gần nhất của hệ thống plugin",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "limit": { "type": "integer", "description": "Số dòng log tối đa (mặc định 100)" }
+                            }
+                        }
+                    },
+                    {
+                        "name": "call_plugin_route",
+                        "description": "Gọi route on_api của một plugin có quyền integration",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "plugin_id": { "type": "string", "description": "Tên/ID của plugin" },
+                                "route": { "type": "string", "description": "Tên route xử lý trong on_api" },
+                                "body": { "type": "string", "description": "Dữ liệu chuỗi/JSON gửi vào ev.text" }
+                            },
+                            "required": ["plugin_id", "route"]
+                        }
                     }
                 ]
             }
@@ -670,6 +721,110 @@ async fn execute_tool_call(
                 _ => (true, json!({ "error": format!("Unsupported action: {action}") })),
             }
         }
+        "list_plugins" => {
+            if bound.is_some() {
+                return (
+                    true,
+                    json!({ "error": "wrong_thread: plugin tools are global-only (run unbound --mcp)" }),
+                );
+            }
+            let plugins = crate::plugins::bus()
+                .map(|b| b.snapshot())
+                .unwrap_or_default();
+            (false, json!({ "ok": true, "plugins": plugins }))
+        }
+        "toggle_plugin" => {
+            if bound.is_some() {
+                return (
+                    true,
+                    json!({ "error": "wrong_thread: plugin tools are global-only (run unbound --mcp)" }),
+                );
+            }
+            let Some(plugin_id) = args
+                .get("plugin_id")
+                .or_else(|| args.get("id"))
+                .and_then(Value::as_str)
+            else {
+                return (true, json!({ "error": "Missing required argument: plugin_id" }));
+            };
+            let Some(enabled) = args.get("enabled").and_then(Value::as_bool) else {
+                return (true, json!({ "error": "Missing required boolean argument: enabled" }));
+            };
+            let Some(bus) = crate::plugins::bus() else {
+                return (true, json!({ "error": "Plugin system not initialized" }));
+            };
+            match bus.set_plugin_enabled(plugin_id, enabled) {
+                Ok(()) => (false, json!({ "ok": true, "id": plugin_id, "enabled": enabled })),
+                Err(e) => (true, json!({ "error": e })),
+            }
+        }
+        "reload_plugins" => {
+            if bound.is_some() {
+                return (
+                    true,
+                    json!({ "error": "wrong_thread: plugin tools are global-only (run unbound --mcp)" }),
+                );
+            }
+            let Some(bus) = crate::plugins::bus() else {
+                return (true, json!({ "error": "Plugin system not initialized" }));
+            };
+            bus.reload_all();
+            let plugins = bus.snapshot();
+            (false, json!({ "ok": true, "plugins": plugins }))
+        }
+        "plugin_logs" => {
+            if bound.is_some() {
+                return (
+                    true,
+                    json!({ "error": "wrong_thread: plugin tools are global-only (run unbound --mcp)" }),
+                );
+            }
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+                .min(500) as usize;
+            let logs = crate::plugins::bus()
+                .map(|b| b.recent_logs(limit))
+                .unwrap_or_default();
+            (false, json!({ "ok": true, "logs": logs }))
+        }
+        "call_plugin_route" => {
+            if bound.is_some() {
+                return (
+                    true,
+                    json!({ "error": "wrong_thread: plugin tools are global-only (run unbound --mcp)" }),
+                );
+            }
+            let Some(plugin_id) = args.get("plugin_id").and_then(Value::as_str) else {
+                return (true, json!({ "error": "Missing required argument: plugin_id" }));
+            };
+            let Some(route) = args.get("route").and_then(Value::as_str) else {
+                return (true, json!({ "error": "Missing required argument: route" }));
+            };
+            let body = args.get("body").and_then(Value::as_str).unwrap_or("");
+            let Some(bus) = crate::plugins::bus() else {
+                return (true, json!({ "error": "Plugin system not initialized" }));
+            };
+            match bus.call_api_route(plugin_id, route, body) {
+                Ok((status, resp_body)) => {
+                    let data = serde_json::from_str::<Value>(&resp_body)
+                        .unwrap_or_else(|_| Value::String(resp_body.clone()));
+                    (
+                        status >= 400,
+                        json!({
+                            "ok": status < 400,
+                            "plugin_id": plugin_id,
+                            "route": route,
+                            "status": status,
+                            "data": data,
+                            "body": resp_body
+                        }),
+                    )
+                }
+                Err(e) => (true, json!({ "error": e })),
+            }
+        }
         _ => (true, json!({ "error": format!("Unknown tool: {name}") })),
     }
 }
@@ -877,6 +1032,117 @@ pub async fn handle_rest_request(
                 }),
             )
         }
+        ("GET", "/api/v1/plugins") => {
+            let plugins = crate::plugins::bus()
+                .map(|b| b.snapshot())
+                .unwrap_or_default();
+            (200, json!({ "ok": true, "plugins": plugins }))
+        }
+        ("POST", p) if p.starts_with("/api/v1/plugins/") && p.ends_with("/toggle") => {
+            let raw_id = p
+                .trim_start_matches("/api/v1/plugins/")
+                .trim_end_matches("/toggle")
+                .trim_matches('/');
+            let plugin_id = url_decode(raw_id);
+            if plugin_id.is_empty() {
+                return (400, json!({ "ok": false, "error": "Missing plugin id" }));
+            }
+            let payload: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+            let Some(enabled) = payload.get("enabled").and_then(Value::as_bool) else {
+                return (
+                    400,
+                    json!({ "ok": false, "error": "Missing boolean field: enabled" }),
+                );
+            };
+            let Some(bus) = crate::plugins::bus() else {
+                return (
+                    503,
+                    json!({ "ok": false, "error": "Plugin system not initialized" }),
+                );
+            };
+            match bus.set_plugin_enabled(&plugin_id, enabled) {
+                Ok(()) => (
+                    200,
+                    json!({ "ok": true, "id": plugin_id, "enabled": enabled }),
+                ),
+                Err(e) => {
+                    let code = if e.contains("not found") { 404 } else { 400 };
+                    (code, json!({ "ok": false, "error": e }))
+                }
+            }
+        }
+        ("POST", "/api/v1/plugins/reload") => {
+            let Some(bus) = crate::plugins::bus() else {
+                return (
+                    503,
+                    json!({ "ok": false, "error": "Plugin system not initialized" }),
+                );
+            };
+            bus.reload_all();
+            let plugins = bus.snapshot();
+            (200, json!({ "ok": true, "plugins": plugins }))
+        }
+        ("GET", "/api/v1/plugins/logs") => {
+            let limit = query_params
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(100)
+                .min(500);
+            let logs = crate::plugins::bus()
+                .map(|b| b.recent_logs(limit))
+                .unwrap_or_default();
+            (200, json!({ "ok": true, "logs": logs }))
+        }
+        ("POST", p) if p.starts_with("/api/v1/plugins/ext/") => {
+            let rest = p.trim_start_matches("/api/v1/plugins/ext/");
+            let Some((raw_id, raw_route)) = rest.split_once('/') else {
+                return (
+                    400,
+                    json!({ "ok": false, "error": "Expected /api/v1/plugins/ext/{plugin_id}/{route}" }),
+                );
+            };
+            let plugin_id = url_decode(raw_id.trim_matches('/'));
+            let route = url_decode(raw_route.trim_matches('/'));
+            if plugin_id.is_empty() || route.is_empty() {
+                return (
+                    400,
+                    json!({ "ok": false, "error": "Missing plugin_id or route" }),
+                );
+            }
+            let Some(bus) = crate::plugins::bus() else {
+                return (
+                    503,
+                    json!({ "ok": false, "error": "Plugin system not initialized" }),
+                );
+            };
+            match bus.call_api_route(&plugin_id, &route, body) {
+                Ok((status, resp_body)) => {
+                    let data = serde_json::from_str::<Value>(&resp_body)
+                        .unwrap_or_else(|_| Value::String(resp_body.clone()));
+                    (
+                        status,
+                        json!({
+                            "ok": status < 400,
+                            "plugin_id": plugin_id,
+                            "route": route,
+                            "status": status,
+                            "data": data,
+                            "body": resp_body
+                        }),
+                    )
+                }
+                Err(e) => {
+                    let code = if e.contains("not found") {
+                        404
+                    } else if e.contains("permission") {
+                        403
+                    } else {
+                        400
+                    };
+                    (code, json!({ "ok": false, "error": e }))
+                }
+            }
+        }
         ("POST", "/api/v1/mcp") => match serde_json::from_str::<Value>(body) {
             Ok(req) => match handle_mcp_request(session, &req, db_path).await {
                 Some(resp) => (200, resp),
@@ -908,6 +1174,11 @@ pub async fn handle_rest_request(
                     "GET /api/v1/autoreply",
                     "POST /api/v1/autoreply",
                     "GET /api/v1/export",
+                    "GET /api/v1/plugins",
+                    "POST /api/v1/plugins/{id}/toggle",
+                    "POST /api/v1/plugins/reload",
+                    "GET /api/v1/plugins/logs",
+                    "POST /api/v1/plugins/ext/{plugin_id}/{route}",
                     "POST /api/v1/mcp"
                 ]
             }),

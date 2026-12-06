@@ -271,3 +271,145 @@ async fn dynamic_rest_and_mcp_track_account_switches_and_logout_isolation() {
     assert_eq!(body["scheduled"]["text"], "scheduled for acc_1");
     assert!(explicit_db.exists());
 }
+
+#[tokio::test]
+async fn api_mcp_lists_toggles_and_routes_plugins() {
+    let guard = TempCwdGuard::new();
+    let plugins_dir = guard.temp_dir.join("plugins");
+    fs::create_dir_all(&plugins_dir).unwrap();
+    fs::write(
+        plugins_dir.join("api_echo.rhai"),
+        r#"# @plugin name=api_echo version=1.0.0 permissions=integration,messages
+fn on_api(ev) {
+    log("api hit: " + ev.route);
+    #{
+        status: 201,
+        body: #{ route: ev.route, echo: ev.text }
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let bus = zalo_rust::plugins::init(plugins_dir.clone(), String::new());
+    bus.reload_all();
+
+    let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+
+    let (code, body) = handle_rest_request(&session, "GET", "/api/v1/plugins", "", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["ok"], true);
+    let plugins = body["plugins"].as_array().unwrap();
+    assert!(plugins
+        .iter()
+        .any(|p| p["name"] == "api_echo" && p["enabled"] == true));
+
+    let (code, body) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/plugins/ext/api_echo/ping",
+        "hello-plugin",
+        "",
+    )
+    .await;
+    assert_eq!(code, 201);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["route"], "ping");
+    assert_eq!(body["data"]["echo"], "hello-plugin");
+
+    let (code, body) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/plugins/api_echo/toggle",
+        r#"{"enabled":false}"#,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["enabled"], false);
+
+    let (code, body) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/plugins/ext/api_echo/ping",
+        "while-disabled",
+        "",
+    )
+    .await;
+    assert_eq!(code, 400);
+    assert_eq!(body["ok"], false);
+
+    let (code, body) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/plugins/api_echo/toggle",
+        r#"{"enabled":true}"#,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(body["enabled"], true);
+
+    let (code, body) = handle_rest_request(&session, "GET", "/api/v1/plugins/logs", "", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["ok"], true);
+    assert!(body["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l.as_str().unwrap_or("").contains("api hit: ping")));
+
+    let (code, body) =
+        handle_rest_request(&session, "POST", "/api/v1/plugins/reload", "", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["ok"], true);
+
+    let tools_resp = handle_mcp_request(
+        &session,
+        &json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" }),
+        "",
+    )
+    .await
+    .unwrap();
+    let tool_names: Vec<&str> = tools_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "list_plugins",
+        "toggle_plugin",
+        "reload_plugins",
+        "plugin_logs",
+        "call_plugin_route",
+    ] {
+        assert!(tool_names.contains(&expected), "missing MCP tool {expected}");
+    }
+
+    let call_resp = handle_mcp_request(
+        &session,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "call_plugin_route",
+                "arguments": {
+                    "plugin_id": "api_echo",
+                    "route": "ping",
+                    "body": "mcp-hi"
+                }
+            }
+        }),
+        "",
+    )
+    .await
+    .unwrap();
+    assert_eq!(call_resp["result"]["isError"], false);
+    let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["status"], 201);
+    assert_eq!(parsed["data"]["echo"], "mcp-hi");
+}
