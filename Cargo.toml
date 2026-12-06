@@ -55,6 +55,11 @@ rhai = "1"
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
 ksni = "0.3"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# Drives the vendored IME translation in tests/ime_commit_integration.rs.
+egui-winit = { version = "0.29", default-features = false }
+raw-window-handle = "0.6"
+
 [target.'cfg(unix)'.dependencies]
 # `flock` for the single-instance GUI lock (already in the tree via other crates).
 libc = "0.2"

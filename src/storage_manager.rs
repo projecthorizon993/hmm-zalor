@@ -252,15 +252,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Atomically create a unique file in `target_dir` for `name` (appending ` (1)`, ` (2)`, ...
-/// before the extension on collision) and write `bytes`. Returns `(final_name, full_path)`.
-pub fn write_unique_file_atomic(
+/// Atomically create a unique empty file in `target_dir` for `name` (appending ` (1)`, ` (2)`, ...
+/// before the extension on collision) using `create_new(true)`.
+/// Returns `(open_file, final_name, dest_path)`.
+pub fn create_unique_file_atomic(
     target_dir: &Path,
     name: &str,
-    bytes: &[u8],
-) -> Result<(String, String), String> {
-    use std::io::Write;
-
+) -> Result<(std::fs::File, String, PathBuf), String> {
     std::fs::create_dir_all(target_dir)
         .map_err(|e| format!("Không thể tạo thư mục lưu file: {e}"))?;
 
@@ -286,20 +284,31 @@ pub fn write_unique_file_atomic(
             .create_new(true)
             .open(&dest_path)
         {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
-                    drop(file);
-                    let _ = std::fs::remove_file(&dest_path);
-                    return Err(format!("Không thể ghi tập tin: {e}"));
-                }
-                return Ok((final_name, dest_path.display().to_string()));
-            }
+            Ok(file) => return Ok((file, final_name, dest_path)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("Không thể ghi tập tin: {e}")),
         }
     }
 
     Err("Không thể tạo tên tập tin duy nhất sau 10000 lần thử".to_string())
+}
+
+/// Atomically create a unique file in `target_dir` for `name` (appending ` (1)`, ` (2)`, ...
+/// before the extension on collision) and write `bytes`. Returns `(final_name, full_path)`.
+pub fn write_unique_file_atomic(
+    target_dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> Result<(String, String), String> {
+    use std::io::Write;
+
+    let (mut file, final_name, dest_path) = create_unique_file_atomic(target_dir, name)?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(format!("Không thể ghi tập tin: {e}"));
+    }
+    Ok((final_name, dest_path.display().to_string()))
 }
 
 /// Delete all temporary cache files (`cache/`, legacy `stickers_cache/`, and `accounts/*/media_cache/`).

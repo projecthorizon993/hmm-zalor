@@ -790,15 +790,131 @@ impl ZaloGuiApp {
         let mut close_popup = false;
 
         if let Some(ref mut popup) = self.incoming_popup {
-            const POPUP_DURATION_MS: u64 = 6500;
+            let bubble_mode = self.settings.tray_bubble_mode;
+            let popup_duration_ms: u64 = if bubble_mode == super::TrayBubbleMode::Simple {
+                5000
+            } else {
+                6500
+            };
             let elapsed_ms = popup.created_at.elapsed().as_millis() as u64;
             // Linux/macOS already get an OS banner (os_notify); the extra window lags on Wayland.
-            if elapsed_ms >= POPUP_DURATION_MS
+            if elapsed_ms >= popup_duration_ms
                 || !self.settings.enable_notifications
+                || bubble_mode == super::TrayBubbleMode::Off
                 || cfg!(not(target_os = "windows"))
             {
                 close_popup = true;
+            } else if bubble_mode == super::TrayBubbleMode::Simple {
+                const POPUP_TITLE: &str = "ctdozlite — Tin nhắn mới";
+                ctx.request_repaint_after(Duration::from_millis(40));
+                let popup_w = 244.0_f32;
+                let popup_h = 44.0_f32;
+                let corner_pos = get_desktop_bottom_right_pos(ctx, popup_w, popup_h);
+                let vp_id = egui::ViewportId::from_hash_of("zalo_corner_notification_popup");
+                let builder = egui::ViewportBuilder::default()
+                    .with_title(POPUP_TITLE)
+                    .with_decorations(false)
+                    .with_always_on_top()
+                    .with_taskbar(false)
+                    .with_resizable(false)
+                    .with_active(false)
+                    .with_position(corner_pos)
+                    .with_inner_size([popup_w, popup_h]);
+
+                let tid_cl = popup.thread_id.clone();
+                let simple_text = super::format_simple_tray_notification(
+                    self.unread_counts.values().sum::<usize>().max(popup.unread_total),
+                );
+                let mut paused = false;
+                let anim_enabled = self.settings.animations_enabled;
+                let anim_speed = self.settings.normalized_animation_speed();
+
+                ctx.show_viewport_immediate(vp_id, builder, |vp_ctx, _class| {
+                    #[cfg(target_os = "windows")]
+                    if super::win32_frameless::sync_frameless_window_by_title(POPUP_TITLE, true) {
+                        vp_ctx.request_repaint();
+                    }
+                    pal.apply_to_ctx_with_anim(vp_ctx, anim_enabled, anim_speed);
+                    vp_ctx.request_repaint_after(Duration::from_millis(40));
+                    if vp_ctx.input(|i| i.pointer.has_pointer()) {
+                        paused = true;
+                    }
+                    if vp_ctx.input(|i| i.key_pressed(Key::Escape)) {
+                        close_popup = true;
+                    }
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::none()
+                                .fill(pal.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, pal.primary))
+                                .rounding(Rounding::same(10.0))
+                                .inner_margin(Margin::symmetric(12.0, 8.0)),
+                        )
+                        .show(vp_ctx, |ui| {
+                            let full_rect = ui.max_rect();
+                            ui.horizontal_centered(|ui| {
+                                ui.label(
+                                    RichText::new(lucide::BELL)
+                                        .size(14.0)
+                                        .color(pal.primary_hover),
+                                );
+                                ui.add_space(4.0);
+                                let label_sense = if allow_interact {
+                                    Sense::click()
+                                } else {
+                                    Sense::hover()
+                                };
+                                let mut text_resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&simple_text)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(pal.text_primary),
+                                    )
+                                    .sense(label_sense),
+                                );
+                                if allow_interact {
+                                    text_resp = text_resp.on_hover_cursor(CursorIcon::PointingHand);
+                                }
+                                if allow_interact && text_resp.clicked() {
+                                    jump_to_tid = Some(tid_cl.clone());
+                                    close_popup = true;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let dismiss_btn = ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(lucide::X)
+                                                    .size(11.0)
+                                                    .color(pal.text_muted),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand);
+                                    if dismiss_btn.clicked() {
+                                        close_popup = true;
+                                    }
+                                });
+                            });
+                            if allow_interact
+                                && !close_popup
+                                && vp_ctx.input(|i| i.pointer.primary_clicked())
+                                && vp_ctx
+                                    .input(|i| i.pointer.interact_pos())
+                                    .map(|p| full_rect.contains(p))
+                                    .unwrap_or(false)
+                            {
+                                jump_to_tid = Some(tid_cl.clone());
+                                close_popup = true;
+                            }
+                        });
+                });
+
+                if paused {
+                    popup.created_at = std::time::Instant::now();
+                }
             } else {
+                const POPUP_DURATION_MS: u64 = 6500;
                 const POPUP_TITLE: &str = "ctdozlite — Tin nhắn mới";
                 ctx.request_repaint_after(Duration::from_millis(40));
                 let popup_w = 376.0_f32;
@@ -2022,19 +2138,24 @@ impl ZaloGuiApp {
                                                         render_toggle_switch(ui, &mut self.settings.autostart_on_boot, pal);
                                                     });
                                                 });
-                                                #[cfg(windows)]
-                                                {
-                                                    ui.add_space(8.0);
-                                                    let previous = self.settings.close_to_tray;
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(RichText::new("Thu nhỏ xuống khay hệ thống khi đóng cửa sổ").color(pal.text_primary).size(13.2));
-                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                            render_toggle_switch(ui, &mut self.settings.close_to_tray, pal);
-                                                        });
+                                                ui.add_space(8.0);
+                                                let previous_close_to_tray = self.settings.close_to_tray;
+                                                ui.horizontal(|ui| {
+                                                    ui.label(RichText::new("Thu nhỏ xuống khay hệ thống khi đóng cửa sổ").color(pal.text_primary).size(13.2));
+                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                        render_toggle_switch(ui, &mut self.settings.close_to_tray, pal);
                                                     });
-                                                    if self.settings.close_to_tray != previous {
-                                                        self.settings.save();
-                                                    }
+                                                });
+                                                let close_to_tray_desc = if cfg!(target_os = "macos") {
+                                                    "Nhấn nút đóng (X) sẽ thu nhỏ ứng dụng xuống Dock thay vì thoát hoàn toàn (Ctrl+Q để thoát hẳn)"
+                                                } else if cfg!(target_os = "linux") {
+                                                    "Nhấn nút đóng (X) sẽ ẩn ứng dụng xuống khay hệ thống khi phiên làm việc hỗ trợ khay (X11); trên Wayland hoặc khi không có khay ứng dụng sẽ thoát (Ctrl+Q để thoát hẳn)"
+                                                } else {
+                                                    "Nhấn nút đóng (X) sẽ ẩn ứng dụng xuống khay hệ thống thay vì thoát hoàn toàn (Ctrl+Q để thoát hẳn)"
+                                                };
+                                                ui.label(RichText::new(close_to_tray_desc).color(pal.text_secondary).size(11.5));
+                                                if self.settings.close_to_tray != previous_close_to_tray {
+                                                    self.settings.save();
                                                 }
                                                 ui.add_space(8.0);
                                                 ui.horizontal(|ui| {
@@ -4101,6 +4222,51 @@ impl ZaloGuiApp {
                                                     });
                                                 });
                                             });
+                                            ui.add_space(14.0);
+
+                                            ui.label(RichText::new("Bong bóng chat ở khay hệ thống").color(pal.text_primary).size(13.5).strong());
+                                            ui.add_space(2.0);
+                                            ui.label(RichText::new("Chọn cách hiển thị thông báo nổi khi có tin nhắn mới ở khay hệ thống").color(pal.text_secondary).size(12.2));
+                                            ui.add_space(6.0);
+                                            settings_card_frame(pal).show(ui, |ui| {
+                                                ui.set_min_width(card_w);
+                                                ui.set_max_width(card_w);
+                                                ui.vertical(|ui| {
+                                                    for (idx, mode) in [
+                                                        super::TrayBubbleMode::Full,
+                                                        super::TrayBubbleMode::Simple,
+                                                        super::TrayBubbleMode::Off,
+                                                    ]
+                                                    .into_iter()
+                                                    .enumerate()
+                                                    {
+                                                        if idx > 0 {
+                                                            ui.add_space(8.0);
+                                                        }
+                                                        let resp = ui.radio_value(
+                                                            &mut self.settings.tray_bubble_mode,
+                                                            mode,
+                                                            RichText::new(mode.label())
+                                                                .color(pal.text_primary)
+                                                                .size(13.2),
+                                                        );
+                                                        ui.horizontal(|ui| {
+                                                            ui.add_space(22.0);
+                                                            ui.label(
+                                                                RichText::new(mode.description())
+                                                                    .color(pal.text_secondary)
+                                                                    .size(11.6),
+                                                            );
+                                                        });
+                                                        if resp.changed() {
+                                                            if mode == super::TrayBubbleMode::Off {
+                                                                self.incoming_popup = None;
+                                                            }
+                                                            self.settings.save();
+                                                        }
+                                                    }
+                                                });
+                                            });
                                         }
                                         SettingsTab::Messages => {
                                             settings_card_frame(pal).show(ui, |ui| {
@@ -5616,6 +5782,7 @@ impl ZaloGuiApp {
                                                 group_id: thread_id,
                                                 is_group,
                                                 have: 0,
+                                                user_initiated: false,
                                             });
                                         }
                                     }
@@ -12079,6 +12246,7 @@ impl ZaloGuiApp {
 
                 if let Some((tid, is_grp)) = open_thread_id {
                     if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
+                        let have = self.threads[idx].messages.len();
                         self.selected_thread_index = idx;
                         self.contacts_view_open = false;
                         self.thread_filter = ThreadFilter::All;
@@ -12087,7 +12255,8 @@ impl ZaloGuiApp {
                                 let _ = tx.send(WorkerCmd::LoadGroupHistory {
                                     group_id: tid,
                                     is_group: true,
-                                    have: 0,
+                                    have,
+                                    user_initiated: false,
                                 });
                             }
                         }

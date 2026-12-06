@@ -716,6 +716,11 @@ pub enum GuiEvent {
     ThreadsUpdated(Vec<Thread>),
     /// A batch received directly from a live message transport.
     LiveThreadsUpdated(Vec<Thread>),
+    /// Hydrated historical messages loaded from SQLite/cloud; merged for display without firing live triggers.
+    HistoryThreadsLoaded {
+        threads: Vec<Thread>,
+        account_uin: String,
+    },
     /// The Windows settings worker completed the queued write.
     #[cfg(windows)]
     SettingsSaveFailed,
@@ -964,7 +969,21 @@ pub enum GuiEvent {
         err: String,
     },
     LoggedOut,
-    HistoryReachedStart(String),
+    HistoryReachedStart {
+        thread_id: String,
+        account_uin: String,
+    },
+    /// Worker finished a `LoadGroupHistory` request; `completed` is false on retryable error/drop.
+    HistoryLoadFinished {
+        thread_id: String,
+        account_uin: String,
+        completed: bool,
+    },
+    /// Account-scoped status bar update emitted by history loading tasks.
+    HistoryStatusUpdate {
+        text: String,
+        account_uin: String,
+    },
     /// An account that is signed in but not shown received new messages.
     BackgroundAccountActivity(crate::background_accounts::BackgroundActivity),
     AccountSwitched {
@@ -1286,6 +1305,51 @@ pub(crate) struct EditingMessage {
     pub old_text: String,
     pub draft: String,
 }
+/// Display mode for the floating notification bubble near the system tray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TrayBubbleMode {
+    /// Rich corner chat bubble with sender name, message preview, and quick reply.
+    #[default]
+    Full,
+    /// Compact single-line count notice ("Có n tin nhắn mới") without message content.
+    Simple,
+    /// Disable the tray notification bubble completely so it never overlaps other windows.
+    Off,
+}
+
+impl TrayBubbleMode {
+    /// Vietnamese option title shown in the Notifications settings panel.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Full => "Bong bóng chat đầy đủ",
+            Self::Simple => "Thông báo đơn giản (Có n tin nhắn mới)",
+            Self::Off => "Tắt bong bóng ở khay hệ thống",
+        }
+    }
+
+    /// Vietnamese description explaining how the mode behaves.
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Full => {
+                "Hiển thị bong bóng xem trước người gửi, nội dung tin nhắn và trả lời nhanh"
+            }
+            Self::Simple => {
+                "Chỉ hiển thị thông báo gọn nhẹ dạng \"Có n tin nhắn mới\", ẩn nội dung tin nhắn"
+            }
+            Self::Off => {
+                "Không hiển thị bong bóng nổi ở khay hệ thống để tránh đè lên các màn hình khác"
+            }
+        }
+    }
+}
+
+/// Format the simple count-only tray notification text ("Có n tin nhắn mới").
+pub(crate) fn format_simple_tray_notification(unread_total: usize) -> String {
+    let count = unread_total.max(1);
+    format!("Có {count} tin nhắn mới")
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(crate) struct AppSettings {
@@ -1327,6 +1391,8 @@ pub(crate) struct AppSettings {
     pub(crate) custom_bubble_in_bg: Option<String>,
     enable_notifications: bool,
     play_notification_sound: bool,
+    #[serde(default)]
+    pub(crate) tray_bubble_mode: TrayBubbleMode,
     quick_messages_enabled: bool,
     quick_reply_enabled: bool,
     quick_reply_items: Vec<String>,
@@ -1394,7 +1460,7 @@ impl Default for AppSettings {
             show_all_contacts: false,
             language: "Tiếng Việt".into(),
             autostart_on_boot: true,
-            close_to_tray: cfg!(windows),
+            close_to_tray: true,
             remember_login: true,
             download_dir: default_dl,
             storage_root: String::new(),
@@ -1424,6 +1490,7 @@ impl Default for AppSettings {
             custom_bubble_in_bg: None,
             enable_notifications: true,
             play_notification_sound: true,
+            tray_bubble_mode: TrayBubbleMode::Full,
             quick_messages_enabled: true,
             quick_reply_enabled: true,
             quick_reply_items: default_quick_reply_items(),
@@ -2154,6 +2221,13 @@ pub struct ZaloGuiApp {
     ime_just_committed: bool,
     ime_is_cjk: bool,
     history_reached_start: HashSet<String>,
+    /// Threads whose initial auto-hydration completed successfully; prevents repeated SQLite/HTTP work on 1-1 DMs.
+    hydrated_threads: HashSet<String>,
+    /// Threads with an in-flight auto-hydration request awaiting worker completion.
+    hydrating_threads: HashSet<String>,
+    /// Threads whose vanish timer was explicitly disabled by the user in this session;
+    /// prevents stale in-flight history snapshots from re-enabling the timer during merge.
+    vanish_user_disabled: HashSet<String>,
     force_scroll_to_bottom: bool,
     #[cfg(target_os = "windows")]
     win_hwnd: usize,
@@ -2580,6 +2654,9 @@ impl ZaloGuiApp {
             ime_just_committed: false,
             ime_is_cjk: false,
             history_reached_start: HashSet::new(),
+            hydrated_threads: HashSet::new(),
+            hydrating_threads: HashSet::new(),
+            vanish_user_disabled: HashSet::new(),
             force_scroll_to_bottom: false,
             #[cfg(target_os = "windows")]
             win_hwnd: {
@@ -3065,41 +3142,65 @@ fn push_thread_chat_notification(
     text_raw: &str,
     unread_count: usize,
     should_mask: bool,
+    tray_bubble_mode: TrayBubbleMode,
     sticker_textures: &HashMap<String, TextureHandle>,
     loading_stickers: &mut HashSet<String>,
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
     incoming_popup: &mut Option<IncomingPopupState>,
     chat_banners: &mut Vec<(String, String)>,
 ) {
-    let (sender_label, preview_short) =
-        format_incoming_notification_text(&thread.name, thread.is_group, sender_raw, text_raw);
-    let raw_avt = thread.avatar.clone().filter(|u| !u.trim().is_empty());
-    let (title, body, avt_url) = mask_chat_notification_payload(
-        should_mask,
-        &sender_label,
-        &preview_short,
-        raw_avt,
-        unread_count,
-    );
-    if let Some(ref url) = avt_url {
-        let tex_key = thumb_cache_key(url);
-        queue_sticker_fetch(
-            sticker_textures,
-            loading_stickers,
-            failed_stickers,
-            tex_key,
-            url.clone(),
-        );
+    match tray_bubble_mode {
+        TrayBubbleMode::Off => {
+            *incoming_popup = None;
+        }
+        TrayBubbleMode::Simple => {
+            let simple_body = format_simple_tray_notification(unread_count);
+            *incoming_popup = Some(IncomingPopupState::new(
+                thread.id.clone(),
+                "ctdozlite".to_string(),
+                simple_body.clone(),
+                None,
+                thread.is_group,
+                unread_count,
+            ));
+            chat_banners.push(("ctdozlite".to_string(), simple_body));
+        }
+        TrayBubbleMode::Full => {
+            let (sender_label, preview_short) = format_incoming_notification_text(
+                &thread.name,
+                thread.is_group,
+                sender_raw,
+                text_raw,
+            );
+            let raw_avt = thread.avatar.clone().filter(|u| !u.trim().is_empty());
+            let (title, body, avt_url) = mask_chat_notification_payload(
+                should_mask,
+                &sender_label,
+                &preview_short,
+                raw_avt,
+                unread_count,
+            );
+            if let Some(ref url) = avt_url {
+                let tex_key = thumb_cache_key(url);
+                queue_sticker_fetch(
+                    sticker_textures,
+                    loading_stickers,
+                    failed_stickers,
+                    tex_key,
+                    url.clone(),
+                );
+            }
+            *incoming_popup = Some(IncomingPopupState::new(
+                thread.id.clone(),
+                title.clone(),
+                body.clone(),
+                avt_url,
+                thread.is_group,
+                unread_count,
+            ));
+            chat_banners.push((title, body));
+        }
     }
-    *incoming_popup = Some(IncomingPopupState::new(
-        thread.id.clone(),
-        title.clone(),
-        body.clone(),
-        avt_url,
-        thread.is_group,
-        unread_count,
-    ));
-    chat_banners.push((title, body));
 }
 
 impl ZaloGuiApp {
@@ -3907,6 +4008,15 @@ impl ZaloGuiApp {
                 continue;
             }
             let live_delivery = matches!(&event, GuiEvent::LiveThreadsUpdated(_));
+            let is_history_delivery = matches!(&event, GuiEvent::HistoryThreadsLoaded { .. });
+            if let GuiEvent::HistoryThreadsLoaded { account_uin, .. } = &event {
+                if !account_uin.is_empty()
+                    && !self.user_uin.is_empty()
+                    && account_uin != &self.user_uin
+                {
+                    continue;
+                }
+            }
             match event {
                 GuiEvent::NotificationAuthorization { request_id, result } => {
                     self.notification_authorization.finish(request_id, result);
@@ -3963,6 +4073,9 @@ impl ZaloGuiApp {
                         self.reaction_unread_counts.clear();
                         self.notified_msg_ids.clear();
                         self.history_reached_start.clear();
+                        self.hydrated_threads.clear();
+                        self.hydrating_threads.clear();
+                        self.vanish_user_disabled.clear();
                         self.draft_map.clear();
                         self.draft_reply_map.clear();
                         self.draft_threads.clear();
@@ -3994,7 +4107,11 @@ impl ZaloGuiApp {
                     self.finish_windows_quit(ctx);
                     break;
                 }
-                GuiEvent::ThreadsUpdated(updates) | GuiEvent::LiveThreadsUpdated(updates) => {
+                GuiEvent::ThreadsUpdated(updates)
+                | GuiEvent::LiveThreadsUpdated(updates)
+                | GuiEvent::HistoryThreadsLoaded {
+                    threads: updates, ..
+                } => {
                     let parked = self.is_parked_in_windows_tray();
                     let parked_live = parked && live_delivery;
                     if !parked {
@@ -4091,6 +4208,12 @@ impl ZaloGuiApp {
                                         .map(|m| (m.id.clone(), m.sender.clone(), m.text.clone()))
                                         .collect::<Vec<_>>()
                                 });
+                                let mut nt = nt;
+                                if is_history_delivery
+                                    && self.vanish_user_disabled.contains(&existing.id)
+                                {
+                                    nt.vanish = None;
+                                }
                                 crate::chat::merge_thread_into(existing, nt, true);
                                 if let Some(until) = settings_muted_until {
                                     existing.presentation.muted = true;
@@ -4159,7 +4282,10 @@ impl ZaloGuiApp {
                                                     .unread_counts
                                                     .entry(existing.id.clone())
                                                     .or_insert(0) += inc_cnt;
-                                                if !is_thread_muted && !parked {
+                                                if !is_thread_muted
+                                                    && !parked
+                                                    && !is_history_delivery
+                                                {
                                                     new_incoming_alert = true;
                                                     if let Some((_, sender_raw, text_raw)) =
                                                         notify_items.last()
@@ -4184,6 +4310,7 @@ impl ZaloGuiApp {
                                                             unread_for_thread,
                                                             mask_notifications
                                                                 || existing_hidden_locked,
+                                                            self.settings.tray_bubble_mode,
                                                             &self.sticker_textures,
                                                             &mut self.loading_stickers,
                                                             &self.failed_stickers,
@@ -4203,7 +4330,7 @@ impl ZaloGuiApp {
                                     // load (LoadGroupHistory merge) không bắn toast trùng.
                                     // Tôn trọng mute thread + toggle notifications; không cộng
                                     // unread riêng cho watch (tin đã có unread thread).
-                                    if existing.is_group {
+                                    if !is_history_delivery && existing.is_group {
                                         let fresh: Vec<&ChatMessage> = existing
                                             .messages
                                             .iter()
@@ -4234,7 +4361,8 @@ impl ZaloGuiApp {
                                     }
                                     // Script per-thread trigger on_message/on_keyword: gom vào hàng đợi
                                     // (tránh borrow self.threads trong iter_mut), chạy sau merge.
-                                    {
+                                    // Exclude hydrated history so opening an older chat never fires live scripts.
+                                    if !is_history_delivery {
                                         let fresh_msgs: Vec<ChatMessage> = existing
                                             .messages
                                             .iter()
@@ -4259,6 +4387,12 @@ impl ZaloGuiApp {
                                 !update_ids.contains(&t.id)
                                     && crate::chat::threads_represent_same_contact(t, &nt)
                             }) {
+                                let mut nt = nt;
+                                if is_history_delivery
+                                    && self.vanish_user_disabled.contains(&existing.id)
+                                {
+                                    nt.vanish = None;
+                                }
                                 crate::chat::merge_thread_into(existing, nt, true);
                                 if let Some(until) = settings_muted_until {
                                     existing.presentation.muted = true;
@@ -4348,6 +4482,7 @@ impl ZaloGuiApp {
                                             text_raw,
                                             inc_cnt,
                                             mask_notifications || nt_hidden_locked,
+                                            self.settings.tray_bubble_mode,
                                             &self.sticker_textures,
                                             &mut self.loading_stickers,
                                             &self.failed_stickers,
@@ -4420,7 +4555,9 @@ impl ZaloGuiApp {
                             }
                         }
                         self.refresh_vanish_watch();
-                        self.persist_threads_async();
+                        if !is_history_delivery {
+                            self.persist_threads_async();
+                        }
                         // Script on_message/on_keyword: gate rẻ theo DB rồi chạy trên RAM snapshot.
                         if !script_msg_pending.is_empty() {
                             let db = crate::store::db_path_for_account(&self.user_uin);
@@ -4532,6 +4669,9 @@ impl ZaloGuiApp {
                     self.selected_thread_index = 0;
                     self.status_msg = format!("Đã chuyển sang tài khoản {name}");
                     self.history_reached_start.clear();
+                    self.hydrated_threads.clear();
+                    self.hydrating_threads.clear();
+                    self.vanish_user_disabled.clear();
                     // Group Workspace cache theo tài khoản cũ → xoá để nạp lại từ DB mới.
                     self.group_note_drafts.clear();
                     self.group_note_loaded.clear();
@@ -4969,21 +5109,44 @@ impl ZaloGuiApp {
                                     (tid, m_title, m_avt, is_grp, m_body)
                                 })
                                 .collect();
-                        #[cfg(target_os = "windows")]
-                        if let Some((tid, title, avt, is_grp, body)) =
-                            masked_reactions.last().cloned()
-                        {
-                            self.incoming_popup = Some(IncomingPopupState::new(
-                                tid, title, body, avt, is_grp, 1,
-                            ));
-                            ctx.request_repaint();
-                        }
-                        #[cfg(not(target_os = "windows"))]
-                        for (title, body) in reaction_os_notify_payloads(
-                            self.should_mask_notifications(),
-                            &masked_reactions,
-                        ) {
-                            crate::os_notify::notify(&title, &body);
+                        match self.settings.tray_bubble_mode {
+                            TrayBubbleMode::Off => {}
+                            TrayBubbleMode::Simple => {
+                                let simple_body =
+                                    format_simple_tray_notification(masked_reactions.len());
+                                #[cfg(target_os = "windows")]
+                                if let Some((tid, _, _, is_grp, _)) = masked_reactions.last() {
+                                    self.incoming_popup = Some(IncomingPopupState::new(
+                                        tid.clone(),
+                                        "ctdozlite".to_string(),
+                                        simple_body.clone(),
+                                        None,
+                                        *is_grp,
+                                        masked_reactions.len(),
+                                    ));
+                                    ctx.request_repaint();
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                crate::os_notify::notify("ctdozlite", &simple_body);
+                            }
+                            TrayBubbleMode::Full => {
+                                #[cfg(target_os = "windows")]
+                                if let Some((tid, title, avt, is_grp, body)) =
+                                    masked_reactions.last().cloned()
+                                {
+                                    self.incoming_popup = Some(IncomingPopupState::new(
+                                        tid, title, body, avt, is_grp, 1,
+                                    ));
+                                    ctx.request_repaint();
+                                }
+                                #[cfg(not(target_os = "windows"))]
+                                for (title, body) in reaction_os_notify_payloads(
+                                    self.should_mask_notifications(),
+                                    &masked_reactions,
+                                ) {
+                                    crate::os_notify::notify(&title, &body);
+                                }
+                            }
                         }
                         if reactions_sound_on {
                             #[cfg(target_os = "windows")]
@@ -5104,6 +5267,11 @@ impl ZaloGuiApp {
                     duration_sec,
                     started_at_sec,
                 } => {
+                    if duration_sec > 0 {
+                        self.vanish_user_disabled.remove(&thread_id);
+                    } else {
+                        self.vanish_user_disabled.insert(thread_id.clone());
+                    }
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                         if duration_sec > 0 {
                             t.vanish = Some(crate::chat::VanishSetting {
@@ -5578,9 +5746,43 @@ impl ZaloGuiApp {
                     // Drawer Scripts đọc log trực tiếp từ DB khi render nên chỉ cần repaint.
                     ctx.request_repaint();
                 }
-                GuiEvent::HistoryReachedStart(tid) => {
-                    self.history_reached_start.insert(tid);
+                GuiEvent::HistoryReachedStart {
+                    thread_id,
+                    account_uin,
+                } => {
+                    if !account_uin.is_empty()
+                        && !self.user_uin.is_empty()
+                        && account_uin != self.user_uin
+                    {
+                        continue;
+                    }
+                    self.history_reached_start.insert(thread_id);
                     self.show_toast("Đã hiển thị toàn bộ lịch sử tin nhắn của cuộc trò chuyện này");
+                }
+                GuiEvent::HistoryLoadFinished {
+                    thread_id,
+                    account_uin,
+                    completed,
+                } => {
+                    if !account_uin.is_empty()
+                        && !self.user_uin.is_empty()
+                        && account_uin != self.user_uin
+                    {
+                        continue;
+                    }
+                    self.hydrating_threads.remove(&thread_id);
+                    if completed {
+                        self.hydrated_threads.insert(thread_id);
+                    }
+                }
+                GuiEvent::HistoryStatusUpdate { text, account_uin } => {
+                    if !account_uin.is_empty()
+                        && !self.user_uin.is_empty()
+                        && account_uin != self.user_uin
+                    {
+                        continue;
+                    }
+                    self.status_msg = text;
                 }
                 GuiEvent::GroupNoteLoaded { thread_id, uin, note, watch, error } => {
                     self.group_note_loading.remove(&thread_id);
@@ -5704,6 +5906,11 @@ impl ZaloGuiApp {
                     errors,
                     cancelled,
                 } => {
+                    if added > 0 {
+                        self.history_reached_start.clear();
+                        self.hydrated_threads.clear();
+                        self.hydrating_threads.clear();
+                    }
                     let mut msg = if !cancelled && added == 0 && errors.is_empty() {
                         let total_have: usize = self
                             .threads
@@ -5889,6 +6096,11 @@ impl ZaloGuiApp {
                     warnings,
                 } => {
                     self.phone_sync_progress = 0.0;
+                    if added > 0 || !threads.is_empty() {
+                        self.history_reached_start.clear();
+                        self.hydrated_threads.clear();
+                        self.hydrating_threads.clear();
+                    }
                     if !threads.is_empty() {
                         for nt in threads {
                             let is_pinned = nt.presentation.pinned
@@ -6340,6 +6552,9 @@ impl ZaloGuiApp {
             if close_requested && !self.allow_quit && self.hides_to_tray() {
                 self.try_trigger_lock(ctx);
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                #[cfg(target_os = "macos")]
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                #[cfg(not(target_os = "macos"))]
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else if quit_now || close_requested {
                 self.allow_quit = true;
@@ -7081,6 +7296,9 @@ impl ZaloGuiApp {
                             #[cfg(not(windows))]
                             if to_tray {
                                 self.try_trigger_lock(ctx);
+                                #[cfg(target_os = "macos")]
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                                #[cfg(not(target_os = "macos"))]
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                             } else {
                                 self.allow_quit = true;
@@ -7682,24 +7900,52 @@ impl ZaloGuiApp {
             if self.settings.play_notification_sound {
                 crate::media::play_notification_chime();
             }
-            #[cfg(target_os = "windows")]
-            if self.is_parked_in_windows_tray() {
-                self.notify_windows_tray();
-                return;
+            match self.settings.tray_bubble_mode {
+                TrayBubbleMode::Off => {}
+                TrayBubbleMode::Simple => {
+                    let total_unread = self.unread_counts.values().sum::<usize>()
+                        + self.background_unread.values().sum::<usize>();
+                    let simple_body = format_simple_tray_notification(total_unread);
+                    #[cfg(target_os = "windows")]
+                    if self.is_parked_in_windows_tray() {
+                        self.notify_windows_tray_with_count("Bạn có tin nhắn mới", total_unread);
+                        return;
+                    }
+                    #[cfg(target_os = "windows")]
+                    {
+                        self.incoming_popup = Some(IncomingPopupState::new(
+                            String::new(),
+                            "ctdozlite".to_string(),
+                            simple_body,
+                            None,
+                            false,
+                            total_unread,
+                        ));
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    crate::os_notify::notify("ctdozlite", &simple_body);
+                }
+                TrayBubbleMode::Full => {
+                    #[cfg(target_os = "windows")]
+                    if self.is_parked_in_windows_tray() {
+                        self.notify_windows_tray();
+                        return;
+                    }
+                    #[cfg(target_os = "windows")]
+                    if let Some((title, body)) = banners.last().cloned() {
+                        self.incoming_popup = Some(IncomingPopupState::new(
+                            String::new(),
+                            title,
+                            body,
+                            None,
+                            false,
+                            activity.incoming,
+                        ));
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    crate::os_notify::notify_chat_batch(&banners);
+                }
             }
-            #[cfg(target_os = "windows")]
-            if let Some((title, body)) = banners.last().cloned() {
-                self.incoming_popup = Some(IncomingPopupState::new(
-                    String::new(),
-                    title,
-                    body,
-                    None,
-                    false,
-                    activity.incoming,
-                ));
-            }
-            #[cfg(not(target_os = "windows"))]
-            crate::os_notify::notify_chat_batch(&banners);
         }
     }
 
@@ -8117,9 +8363,22 @@ impl ZaloGuiApp {
     /// Show a Windows tray balloon while leaving sound preference to the application chime.
     #[cfg(windows)]
     fn notify_windows_tray_with_body(&self, body: &str) {
+        self.notify_windows_tray_with_count(body, self.unread_counts.values().sum());
+    }
+
+    /// Show a Windows tray balloon with an explicit unread count for Simple mode.
+    #[cfg(windows)]
+    fn notify_windows_tray_with_count(&self, body: &str, unread_count: usize) {
+        if self.settings.tray_bubble_mode == TrayBubbleMode::Off {
+            return;
+        }
         if let Some(tray) = &self.windows_tray {
-            let body = tray_notification_body(self.should_mask_notifications(), body);
-            if !tray.notify(body) {
+            let effective = if self.settings.tray_bubble_mode == TrayBubbleMode::Simple {
+                format_simple_tray_notification(unread_count)
+            } else {
+                tray_notification_body(self.should_mask_notifications(), body).to_string()
+            };
+            if !tray.notify(&effective) {
                 eprintln!("Windows did not accept the tray notification");
             }
         }
@@ -8256,12 +8515,13 @@ impl ZaloGuiApp {
         ctx.request_repaint();
     }
 
-    /// Closing the window hides it to the tray instead of quitting (Linux, tray shown).
+    /// Closing the window hides it to the tray (or macOS Dock) instead of quitting when enabled.
     fn hides_to_tray(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
             // winit cannot hide a window on Wayland (set_visible is a no-op), so X must quit there.
-            self.tray.is_some()
+            self.settings.close_to_tray
+                && self.tray.is_some()
                 && tray::host_online()
                 && std::env::var_os("WAYLAND_DISPLAY").is_none()
         }
@@ -8269,7 +8529,11 @@ impl ZaloGuiApp {
         {
             self.settings.close_to_tray && self.active_call.is_none()
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(target_os = "macos")]
+        {
+            self.settings.close_to_tray
+        }
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         {
             false
         }
@@ -8306,5 +8570,124 @@ pub fn windows_close_action(quit: bool, close_to_tray: bool, active_call: bool) 
         WindowsCloseAction::Minimize
     } else {
         WindowsCloseAction::Park
+    }
+}
+
+#[cfg(test)]
+mod tray_bubble_tests {
+    use super::*;
+
+    #[test]
+    fn tray_bubble_mode_serde_roundtrip() {
+        for (mode, expected) in [
+            (TrayBubbleMode::Full, "\"full\""),
+            (TrayBubbleMode::Simple, "\"simple\""),
+            (TrayBubbleMode::Off, "\"off\""),
+        ] {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(json, expected);
+            let parsed: TrayBubbleMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, mode);
+        }
+    }
+
+    #[test]
+    fn simple_tray_notification_formats_unread_count() {
+        assert_eq!(format_simple_tray_notification(0), "Có 1 tin nhắn mới");
+        assert_eq!(format_simple_tray_notification(1), "Có 1 tin nhắn mới");
+        assert_eq!(format_simple_tray_notification(5), "Có 5 tin nhắn mới");
+    }
+
+    #[test]
+    fn app_settings_tray_defaults_and_roundtrip() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.close_to_tray);
+        assert_eq!(legacy.tray_bubble_mode, TrayBubbleMode::Full);
+
+        let custom = AppSettings {
+            close_to_tray: false,
+            tray_bubble_mode: TrayBubbleMode::Simple,
+            ..AppSettings::default()
+        };
+        let raw = serde_json::to_string(&custom).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&raw).unwrap();
+        assert!(!parsed.close_to_tray);
+        assert_eq!(parsed.tray_bubble_mode, TrayBubbleMode::Simple);
+    }
+
+    #[test]
+    fn push_thread_chat_notification_respects_tray_bubble_mode() {
+        let thread = Thread {
+            id: "thread-1".into(),
+            name: "Alice".into(),
+            ..Default::default()
+        };
+        let textures = HashMap::new();
+        let mut loading = HashSet::new();
+        let failed = HashMap::new();
+
+        // Off mode suppresses popup and banner.
+        let mut popup = None;
+        let mut banners = Vec::new();
+        push_thread_chat_notification(
+            &thread,
+            "Alice",
+            "Secret text",
+            3,
+            false,
+            TrayBubbleMode::Off,
+            &textures,
+            &mut loading,
+            &failed,
+            &mut popup,
+            &mut banners,
+        );
+        assert!(popup.is_none());
+        assert!(banners.is_empty());
+
+        // Simple mode hides sender/content and reports only the count.
+        let mut popup = None;
+        let mut banners = Vec::new();
+        push_thread_chat_notification(
+            &thread,
+            "Alice",
+            "Secret text",
+            3,
+            false,
+            TrayBubbleMode::Simple,
+            &textures,
+            &mut loading,
+            &failed,
+            &mut popup,
+            &mut banners,
+        );
+        let p = popup.expect("simple mode should populate popup");
+        assert_eq!(p.sender_name, "ctdozlite");
+        assert_eq!(p.preview_text, "Có 3 tin nhắn mới");
+        assert_eq!(
+            banners,
+            vec![("ctdozlite".to_string(), "Có 3 tin nhắn mới".to_string())]
+        );
+
+        // Full mode preserves sender and preview text.
+        let mut popup = None;
+        let mut banners = Vec::new();
+        push_thread_chat_notification(
+            &thread,
+            "Alice",
+            "Xin chào",
+            2,
+            false,
+            TrayBubbleMode::Full,
+            &textures,
+            &mut loading,
+            &failed,
+            &mut popup,
+            &mut banners,
+        );
+        let p = popup.expect("full mode should populate popup");
+        assert_eq!(p.sender_name, "Alice");
+        assert!(p.preview_text.contains("Xin chào"));
+        assert_eq!(banners.len(), 1);
     }
 }

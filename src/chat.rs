@@ -2460,16 +2460,53 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
-fn md5_hex_bytes(bytes: &[u8]) -> String {
+/// Compute the lowercase hex MD5 checksum of a file on disk by streaming in 64 KiB chunks.
+pub fn md5_hex_file(path: &std::path::Path) -> std::io::Result<String> {
     use md5::{Digest, Md5};
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)?;
     let mut h = Md5::new();
-    h.update(bytes);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
     let out = h.finalize();
-    out.iter().fold(String::with_capacity(32), |mut acc, b| {
+    Ok(out.iter().fold(String::with_capacity(32), |mut acc, b| {
         use std::fmt::Write;
         let _ = write!(acc, "{b:02x}");
         acc
-    })
+    }))
+}
+
+/// Read up to `max_len` bytes from `file` into `buf`, looping across short reads until
+/// either `max_len` bytes are collected or EOF is reached.
+pub fn read_file_chunk(
+    file: &mut std::fs::File,
+    buf: &mut Vec<u8>,
+    max_len: usize,
+) -> std::io::Result<usize> {
+    use std::io::Read;
+
+    buf.clear();
+    if buf.capacity() < max_len {
+        buf.reserve(max_len - buf.capacity());
+    }
+    buf.resize(max_len, 0);
+    let mut total = 0usize;
+    while total < max_len {
+        let n = file.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    buf.truncate(total);
+    Ok(total)
 }
 
 /// How long `send_attachment` waits for the `file_done` control event of an async file upload.
@@ -2812,8 +2849,55 @@ pub(crate) fn probe_mp4_metadata(bytes: &[u8]) -> Option<(u64, u32, u32)> {
     }
 }
 
-fn probe_video_metadata(path: &std::path::Path, bytes: &[u8]) -> (u64, u32, u32) {
-    if let Some((dur, w, h)) = probe_mp4_metadata(bytes) {
+/// Scan top-level MP4 boxes on disk without reading huge `mdat` payloads into RAM,
+/// loading only the `moov` box (bounded at 8 MiB) for metadata parsing.
+fn probe_mp4_metadata_from_file(path: &std::path::Path) -> Option<(u64, u32, u32)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    const MAX_MOOV_BYTES: u64 = 8 * 1024 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut pos = 0u64;
+    let mut header = [0u8; 8];
+    let mut ext_hdr = [0u8; 8];
+
+    while pos.saturating_add(8) <= file_len {
+        file.seek(SeekFrom::Start(pos)).ok()?;
+        file.read_exact(&mut header).ok()?;
+        let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+        let fourcc = [header[4], header[5], header[6], header[7]];
+        let (hdr_len, total_len) = if size32 == 1 {
+            if pos.saturating_add(16) > file_len {
+                break;
+            }
+            file.read_exact(&mut ext_hdr).ok()?;
+            (16u64, u64::from_be_bytes(ext_hdr))
+        } else if size32 == 0 {
+            (8u64, file_len.saturating_sub(pos))
+        } else {
+            (8u64, size32 as u64)
+        };
+        if total_len < hdr_len {
+            break;
+        }
+        let end = pos.saturating_add(total_len).min(file_len);
+        let box_len = end.saturating_sub(pos);
+        if &fourcc == b"moov" && box_len <= MAX_MOOV_BYTES {
+            file.seek(SeekFrom::Start(pos)).ok()?;
+            let mut moov_buf = vec![0u8; box_len as usize];
+            file.read_exact(&mut moov_buf).ok()?;
+            return probe_mp4_metadata(&moov_buf);
+        }
+        if end <= pos {
+            break;
+        }
+        pos = end;
+    }
+    None
+}
+
+fn probe_video_metadata(path: &std::path::Path) -> (u64, u32, u32) {
+    if let Some((dur, w, h)) = probe_mp4_metadata_from_file(path) {
         return (
             dur,
             if w > 0 { w } else { 1280 },
@@ -3036,8 +3120,9 @@ pub async fn send_attachment_in_layout(
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
-    let file_bytes = std::fs::read(file_path)?;
-    if file_bytes.is_empty() {
+    let mut upload_file = std::fs::File::open(file_path)?;
+    let total_size = upload_file.metadata()?.len();
+    if total_size == 0 {
         anyhow::bail!("Tập tin rỗng (0 byte)");
     }
     let file_name = file_path
@@ -3071,15 +3156,12 @@ pub async fn send_attachment_in_layout(
         to_id
     };
     let client_id = next_client_message_id();
-    let total_size = file_bytes.len() as u64;
-    let chunk_size: usize = 1_048_576; // 1 MiB chunks
-    let total_chunks = file_bytes.len().div_ceil(chunk_size).max(1);
+    let chunk_size: usize = 1_048_576;
+    let total_chunks = total_size.div_ceil(chunk_size as u64).max(1);
     let target_type = if is_group { 11 } else { 2 };
 
     if is_image {
-        let (width, height) = image::load_from_memory(&file_bytes)
-            .map(|img| (img.width(), img.height()))
-            .unwrap_or((800, 600));
+        let (width, height) = image::image_dimensions(file_path).unwrap_or((800, 600));
         let mime = match ext.as_str() {
             "png" => "image/png",
             "webp" => "image/webp",
@@ -3094,8 +3176,12 @@ pub async fn send_attachment_in_layout(
         };
 
         let mut last_up_dec = Value::Null;
-        for (idx, chunk) in file_bytes.chunks(chunk_size).enumerate() {
-            let chunk_id = idx + 1;
+        let mut chunk_buf = Vec::new();
+        for chunk_id in 1..=total_chunks {
+            let read_len = read_file_chunk(&mut upload_file, &mut chunk_buf, chunk_size)?;
+            if read_len == 0 {
+                break;
+            }
             let mut m = serde_json::Map::new();
             m.insert("totalChunk".into(), json!(total_chunks));
             m.insert("fileName".into(), json!(file_name));
@@ -3116,7 +3202,7 @@ pub async fn send_attachment_in_layout(
                 s.common_params()
             );
             let up_raw = s
-                .post_multipart(&url, "chunkContent", &file_name, mime, chunk)
+                .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
                 .await?;
             last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
         }
@@ -3213,8 +3299,9 @@ pub async fn send_attachment_in_layout(
                 "{file_host}{single_ep}?{}&params={params}&type={target_type}",
                 s.common_params()
             );
+            let fallback_bytes = std::fs::read(file_path)?;
             let r = s
-                .post_multipart(&url, "fileContent", &file_name, mime, &file_bytes)
+                .post_multipart(&url, "fileContent", &file_name, mime, &fallback_bytes)
                 .await?;
             s.maybe_decrypt(r, s.session_key_bytes()).await
         };
@@ -3247,9 +3334,9 @@ pub async fn send_attachment_in_layout(
         // renders the sent photo immediately without an extra network round-trip.
         let cache_key = format!("thumb_{}", crate::crypto::md5_hex(&final_thumb));
         // Best effort: a failed cache write only costs one thumbnail re-download.
-        let _ = std::fs::write(
+        let _ = std::fs::copy(
+            file_path,
             crate::account_manager::ensure_media_cache_dir().join(format!("{cache_key}.png")),
-            &file_bytes,
         );
 
         let msg_id = send_resp
@@ -3318,7 +3405,7 @@ pub async fn send_attachment_in_layout(
         "txt" | "md" | "log" => "text/plain",
         _ => "application/octet-stream",
     };
-    let checksum = md5_hex_bytes(&file_bytes);
+    let checksum = md5_hex_file(file_path)?;
     let upload_ep = if is_group {
         "/api/group/asyncfile/upload"
     } else {
@@ -3326,8 +3413,12 @@ pub async fn send_attachment_in_layout(
     };
 
     let mut last_up_dec = Value::Null;
-    for (idx, chunk) in file_bytes.chunks(chunk_size).enumerate() {
-        let chunk_id = idx + 1;
+    let mut chunk_buf = Vec::new();
+    for chunk_id in 1..=total_chunks {
+        let read_len = read_file_chunk(&mut upload_file, &mut chunk_buf, chunk_size)?;
+        if read_len == 0 {
+            break;
+        }
         let mut m = serde_json::Map::new();
         m.insert("totalChunk".into(), json!(total_chunks));
         m.insert("fileName".into(), json!(file_name));
@@ -3347,7 +3438,7 @@ pub async fn send_attachment_in_layout(
             s.common_params()
         );
         let up_raw = s
-            .post_multipart(&url, "chunkContent", &file_name, mime, chunk)
+            .post_multipart(&url, "chunkContent", &file_name, mime, &chunk_buf)
             .await
             .map_err(|e| anyhow::anyhow!("tải lên phần {chunk_id}/{total_chunks} thất bại: {e}"))?;
         last_up_dec = s.maybe_decrypt(up_raw, s.session_key_bytes()).await;
@@ -3382,7 +3473,7 @@ pub async fn send_attachment_in_layout(
     }
 
     if is_video && !file_url.is_empty() {
-        let (duration_ms, vid_w, vid_h) = probe_video_metadata(file_path, &file_bytes);
+        let (duration_ms, vid_w, vid_h) = probe_video_metadata(file_path);
         let thumb_url = match generate_video_thumbnail_jpeg(file_path, vid_w, vid_h) {
             Some(jpeg) => upload_video_thumbnail(
                 s,

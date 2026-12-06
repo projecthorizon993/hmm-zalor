@@ -438,3 +438,63 @@ fn deferred_portable_unwind_restores_original() {
     assert_eq!(fs::read(&destination).unwrap(), b"old executable");
     assert_eq!(fs::read_dir(&sandbox.0).unwrap().count(), 1);
 }
+
+// POSIX paths are not absolute on Windows.
+#[cfg(unix)]
+#[test]
+fn portable_target_is_appimage_when_running_from_its_mount() {
+    let target = zalo_rust::updater::portable_install_path(
+        PathBuf::from("/tmp/.mount_ctdozlAbc/usr/bin/ctdozlite"),
+        Some("/home/u/.local/bin/ctdozlite".into()),
+        Some("/tmp/.mount_ctdozlAbc".into()),
+    );
+    assert_eq!(target, PathBuf::from("/home/u/.local/bin/ctdozlite"));
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_target_ignores_appimage_inherited_from_another_process() {
+    let exe = PathBuf::from("/home/u/.local/bin/ctdozlite");
+    let target = zalo_rust::updater::portable_install_path(
+        exe.clone(),
+        Some("/home/u/Apps/Other.AppImage".into()),
+        Some("/tmp/.mount_OtherXyz".into()),
+    );
+    assert_eq!(target, exe);
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_target_ignores_appimage_without_appdir() {
+    let exe = PathBuf::from("/opt/ctdozlite/ctdozlite");
+    let target = zalo_rust::updater::portable_install_path(
+        exe.clone(),
+        Some("/home/u/Other.AppImage".into()),
+        None,
+    );
+    assert_eq!(target, exe);
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_target_rejects_empty_appdir() {
+    let exe = PathBuf::from("/opt/ctdozlite/ctdozlite");
+    let target = zalo_rust::updater::portable_install_path(
+        exe.clone(),
+        Some("/home/u/Other.AppImage".into()),
+        Some("".into()),
+    );
+    assert_eq!(target, exe);
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_target_rejects_root_appdir() {
+    let exe = PathBuf::from("/opt/ctdozlite/ctdozlite");
+    let target = zalo_rust::updater::portable_install_path(
+        exe.clone(),
+        Some("/home/u/Other.AppImage".into()),
+        Some("/".into()),
+    );
+    assert_eq!(target, exe);
+}

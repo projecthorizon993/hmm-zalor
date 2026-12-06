@@ -578,53 +578,121 @@ pub(super) fn pick_native_folder_dialog_result(title: &str) -> FolderPick {
         }
     }
 }
+/// Deduplication window (seconds) so a single physical `Ctrl+V` / `Shift+Insert` press cannot
+/// fire twice across adjacent frames when Windows `GetAsyncKeyState` polling and `egui` keyboard
+/// / `Event::Paste` events arrive one frame apart (#220).
+const CLIPBOARD_PASTE_DEDUP_SECS: f64 = 0.25;
+
+/// Stateful gate unifying `egui` paste events and Windows `GetAsyncKeyState` edge polling without
+/// triggering duplicate pastes for one keypress.
+#[derive(Default)]
+pub(crate) struct ClipboardPasteGate {
+    was_win32_down: bool,
+    last_trigger_secs: Option<f64>,
+}
+
+impl ClipboardPasteGate {
+    /// Evaluate one frame's paste inputs using `egui`'s monotonic `now_secs` clock.
+    pub(crate) fn poll(
+        &mut self,
+        focused: bool,
+        now_secs: f64,
+        egui_paste: bool,
+        win32_down: Option<bool>,
+    ) -> bool {
+        let edge_triggered = if !focused {
+            self.was_win32_down = false;
+            false
+        } else if let Some(down) = win32_down {
+            let prev = self.was_win32_down;
+            self.was_win32_down = down;
+            down && !prev
+        } else {
+            false
+        };
+
+        if !(egui_paste || edge_triggered) {
+            return false;
+        }
+        if self.last_trigger_secs.is_some_and(|prev| {
+            now_secs >= prev && (now_secs - prev) < CLIPBOARD_PASTE_DEDUP_SECS
+        }) {
+            return false;
+        }
+        self.last_trigger_secs = Some(now_secs);
+        true
+    }
+}
+
+/// Check whether `egui`'s current frame input contains a non-repeat paste shortcut or `Event::Paste`.
+pub(crate) fn egui_paste_event_triggered(i: &egui::InputState) -> bool {
+    i.events.iter().any(|e| match e {
+        egui::Event::Key {
+            key: Key::V,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } => modifiers.ctrl,
+        egui::Event::Key {
+            key: Key::Insert,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } => modifiers.shift,
+        egui::Event::Paste(_) => true,
+        _ => false,
+    })
+}
+
 /// Detect `Ctrl+V` or `Shift+Insert` reliably on Windows even when `egui-winit` swallows `Key::V`
-/// because the system clipboard contains an image instead of UTF-8 text.
+/// because the system clipboard contains an image instead of UTF-8 text, while deduplicating
+/// cross-frame `GetAsyncKeyState` + `egui` paste triggers (#220).
 pub(super) fn is_clipboard_paste_triggered(ctx: &egui::Context) -> bool {
-    let egui_paste = ctx.input(|i| {
-        (i.modifiers.ctrl && i.key_pressed(Key::V))
-            || (i.modifiers.shift && i.key_pressed(Key::Insert))
-            || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
-    });
+    let (focused, now_secs, egui_paste) =
+        ctx.input(|i| (i.focused, i.time, egui_paste_event_triggered(i)));
+
+    static PASTE_GATE: std::sync::Mutex<ClipboardPasteGate> =
+        std::sync::Mutex::new(ClipboardPasteGate {
+            was_win32_down: false,
+            last_trigger_secs: None,
+        });
 
     #[cfg(target_os = "windows")]
-    {
+    let win32_down = if !focused {
+        None
+    } else {
         #[link(name = "user32")]
         extern "system" {
             fn GetAsyncKeyState(v_key: i32) -> i16;
         }
-        static WAS_PASTE_DOWN: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
-
-        let is_focused = ctx.input(|i| i.focused);
-        if !is_focused {
-            WAS_PASTE_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
-            return egui_paste;
-        }
-        let (win32_down, modifier_held) = unsafe {
-            let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0; // VK_CONTROL
-            let v_key = (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0; // 'V'
-            let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0; // VK_SHIFT
-            let ins = (GetAsyncKeyState(0x2D) as u16 & 0x8000) != 0; // VK_INSERT
+        let (down, modifier_held) = unsafe {
+            let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
+            let v_key = (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0;
+            let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0;
+            let ins = (GetAsyncKeyState(0x2D) as u16 & 0x8000) != 0;
             ((ctrl && v_key) || (shift && ins), ctrl || shift)
         };
         if modifier_held {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
-        let prev = WAS_PASTE_DOWN.swap(win32_down, std::sync::atomic::Ordering::SeqCst);
-        let edge_triggered = win32_down && !prev;
-        return egui_paste || edge_triggered;
-    }
+        Some(down)
+    };
 
     #[cfg(not(target_os = "windows"))]
-    {
-        egui_paste
+    let win32_down: Option<bool> = None;
+
+    match PASTE_GATE.lock() {
+        Ok(mut gate) => gate.poll(focused, now_secs, egui_paste, win32_down),
+        Err(_) => egui_paste,
     }
 }
 
 pub(super) fn finalize_clipboard_rgba_image(
     rgba: image::RgbaImage,
 ) -> Option<(std::path::PathBuf, u32, u32, egui::ColorImage)> {
+    static CLIPBOARD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 {
         return None;
@@ -633,8 +701,9 @@ pub(super) fn finalize_clipboard_rgba_image(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
+    let seq = CLIPBOARD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = crate::account_manager::ensure_media_cache_dir()
-        .join(format!("clipboard_{now_ms}.png"));
+        .join(format!("clipboard_{now_ms}_{seq}.png"));
     rgba.save(&path).ok()?;
 
     let thumb = if width > 240 || height > 240 {
@@ -7244,4 +7313,151 @@ pub(super) fn render_reactions(
     });
 
     action
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn doc_preview_card_shows_limit_error_and_opens_next_document() {
+        let ctx = egui::Context::default();
+        let palette = ThemePalette::dark();
+        let msg = ChatMessage {
+            id: "preview-message".to_string(),
+            ..Default::default()
+        };
+
+        let render = |events, preview, error| {
+            let mut action = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        action = render_doc_card(
+                            ui,
+                            &msg,
+                            AttachmentKind::Word,
+                            "example.docx",
+                            Color32::WHITE,
+                            &palette,
+                            preview,
+                            false,
+                            error,
+                        );
+                    });
+                },
+            );
+            (output, action)
+        };
+        let find_text = |output: &egui::FullOutput, text: &str| {
+            output.shapes.iter().find_map(|clip| match &clip.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => {
+                    Some(shape.pos + shape.galley.rect.center().to_vec2())
+                }
+                _ => None,
+            })
+        };
+
+        let (failed, _) = render(vec![], None, Some("File quá lớn để xem trước"));
+        assert!(find_text(&failed, "Lỗi: File quá lớn để xem trước").is_some());
+
+        let (ready, _) = render(vec![], Some("Hello"), None);
+        assert!(find_text(&ready, "Hello").is_some());
+        let button = find_text(&ready, "Xem đầy đủ").unwrap();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: button,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, action) = render(
+            vec![egui::Event::PointerMoved(button), click(true), click(false)],
+            Some("Hello"),
+            None,
+        );
+        assert!(matches!(
+            action,
+            Some(BubbleAction::OpenDocViewer { msg_id, file_name })
+                if msg_id == "preview-message" && file_name == "example.docx"
+        ));
+    }
+
+    #[test]
+    fn clipboard_paste_gate_deduplicates_win32_edge_then_egui_paste() {
+        let mut gate = ClipboardPasteGate::default();
+        assert!(gate.poll(true, 10.000, false, Some(true)));
+        assert!(!gate.poll(true, 10.016, true, Some(true)));
+        assert!(!gate.poll(true, 10.032, true, Some(false)));
+    }
+
+    #[test]
+    fn clipboard_paste_gate_deduplicates_egui_paste_then_win32_edge() {
+        let mut gate = ClipboardPasteGate::default();
+        assert!(gate.poll(true, 20.000, true, Some(false)));
+        assert!(!gate.poll(true, 20.016, false, Some(true)));
+        assert!(!gate.poll(true, 20.050, false, Some(true)));
+    }
+
+    #[test]
+    fn clipboard_paste_gate_allows_second_deliberate_paste_after_window() {
+        let mut gate = ClipboardPasteGate::default();
+        assert!(gate.poll(true, 30.000, false, Some(true)));
+        assert!(!gate.poll(true, 30.016, true, Some(true)));
+        assert!(!gate.poll(true, 30.100, false, Some(false)));
+        assert!(gate.poll(true, 30.300, false, Some(true)));
+    }
+
+    #[test]
+    fn clipboard_paste_gate_resets_win32_edge_when_unfocused() {
+        let mut gate = ClipboardPasteGate::default();
+        assert!(gate.poll(true, 40.000, false, Some(true)));
+        assert!(!gate.poll(false, 40.100, false, None));
+        assert!(gate.poll(true, 40.400, false, Some(true)));
+    }
+
+    #[test]
+    fn clipboard_paste_ignores_key_repeat_events() {
+        let ctx = egui::Context::default();
+        let ctrl_v = |repeat| egui::Event::Key {
+            key: Key::V,
+            physical_key: Some(Key::V),
+            pressed: true,
+            repeat,
+            modifiers: egui::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+        };
+        let mut first = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                focused: true,
+                time: Some(50.0),
+                events: vec![ctrl_v(false)],
+                ..Default::default()
+            },
+            |ctx| {
+                first = ctx.input(egui_paste_event_triggered);
+            },
+        );
+        assert!(first, "initial Ctrl+V press must trigger");
+
+        let mut repeated = true;
+        let _ = ctx.run(
+            egui::RawInput {
+                focused: true,
+                time: Some(50.4),
+                events: vec![ctrl_v(true)],
+                ..Default::default()
+            },
+            |ctx| {
+                repeated = ctx.input(egui_paste_event_triggered);
+            },
+        );
+        assert!(!repeated, "OS key-repeat Ctrl+V must not re-trigger paste");
+    }
 }

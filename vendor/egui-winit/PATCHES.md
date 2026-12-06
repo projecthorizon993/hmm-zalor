@@ -35,6 +35,31 @@ dedents the block). Ignoring whitespace, the diff against upstream is:
                          }
 ```
 
+## `src/lib.rs`: start composition at a commit without a preedit
+
+Some Linux input methods commit text without showing a preedit first: Ngó Sen
+in its default mode lets the letters through as keys, then sends Backspace and
+commits the marked letter (`thw` gives `ư`). `TextEdit` inserts a commit only
+when the cursor is where it was when composition started, which is recorded on
+`Enabled` or `Preedit`. With `Enabled` skipped on Linux (above) and no preedit,
+that position was stale, so every such commit was dropped and only the plain
+letters stayed.
+
+On Linux the `Commit` arm now calls `ime_event_enable()` first. It sends
+`Enabled` only when no composition has started, so a commit after a preedit is
+handled as before.
+
+The IME arm of `on_window_event` moved into `pub fn on_ime`, which needs no
+window, so `tests/ime_commit_integration.rs` can drive it.
+
+```diff
+             winit::event::Ime::Commit(text) => {
++                if cfg!(target_os = "linux") {
++                    self.ime_event_enable();
++                }
+                 self.egui_input
+```
+
 ## `src/lib.rs`: keep the paste key event when the clipboard has no text
 
 Upstream turns `Ctrl+V` / `Shift+Insert` / `Paste` into `Event::Paste(text)`

@@ -68,14 +68,13 @@ pub async fn sync_thread(s: &Session, t: &mut Thread) -> Result<usize> {
 
     let db_for_load = db_path.clone();
     let id_for_load = id.clone();
-    let mut loaded_vec = vec![t.clone()];
+    let mut loaded_thread = t.clone();
     let (loaded_thread, oldest_db) = tokio::task::spawn_blocking(move || {
-        store::load_history_into_threads(&db_for_load, &mut loaded_vec, 1000);
-        let oldest = MessageStore::open(&db_for_load)
-            .ok()
-            .and_then(|st| st.oldest_msg_id(&id_for_load));
-        let loaded = loaded_vec.into_iter().next().unwrap_or_default();
-        (loaded, oldest)
+        let oldest = MessageStore::open(&db_for_load).ok().and_then(|st| {
+            let _ = st.hydrate_single_thread(&mut loaded_thread, 1000);
+            st.oldest_msg_id(&id_for_load)
+        });
+        (loaded_thread, oldest)
     })
     .await?;
     *t = loaded_thread;
@@ -151,16 +150,161 @@ fn sync_error_summary(error: &anyhow::Error) -> String {
     }
 }
 
+/// Returns `true` for numeric server message IDs accepted as `/api/cm/getoldv2` cursors.
+/// Local synthetic IDs (`out_*`, `msg_*`, `{thread}_{ts}`) and `"0"` are rejected by the server.
+pub fn is_server_msg_id(id: &str) -> bool {
+    !id.is_empty() && id != "0" && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Scan `messages` (assumed sorted oldest-first) for the oldest valid numeric server message ID.
+pub fn oldest_server_msg_id(messages: &[chat::ChatMessage]) -> Option<String> {
+    messages
+        .iter()
+        .map(|m| m.id.as_str())
+        .find(|id| is_server_msg_id(id))
+        .map(str::to_string)
+}
+
+/// Next pagination step after merging one cloud history page (`/api/cm/getrecentv2` or `getoldv2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloudPageAction {
+    /// Retry the same cursor against cold storage (`isOld = 1` / `getoldv2`).
+    SwitchToOldStorage,
+    /// Advance to `next_cursor` and request the next older page.
+    Continue {
+        next_cursor: String,
+        next_is_old: bool,
+    },
+    /// Server reported `more_after = true` but did not return a distinct valid cursor.
+    /// Treated as a retryable failure so the thread is never permanently locked out.
+    Stalled,
+    /// Server explicitly reported `more_after = false` (no older history).
+    Exhausted,
+}
+
+/// Decide the next cloud pagination step from the merged page metadata.
+///
+/// Unlike a naive `new_len == prev_len` check, a page containing only already-persisted or
+/// filtered messages still advances when `more_after` is `true` and the cursor moves to a
+/// distinct valid server message ID; the caller bounds total iterations via `MAX_CLOUD_PAGES`.
+pub fn next_cloud_page_action(
+    cursor: &str,
+    is_old: bool,
+    prev_len: usize,
+    new_len: usize,
+    more_after: bool,
+    next_is_old: bool,
+    next_cursor: Option<String>,
+) -> CloudPageAction {
+    if new_len == prev_len && !is_old && next_is_old && more_after {
+        return CloudPageAction::SwitchToOldStorage;
+    }
+    if !more_after {
+        return CloudPageAction::Exhausted;
+    }
+    match next_cursor.filter(|nc| is_server_msg_id(nc) && nc != cursor) {
+        Some(nc) => CloudPageAction::Continue {
+            next_cursor: nc,
+            next_is_old,
+        },
+        None => CloudPageAction::Stalled,
+    }
+}
+
+/// Compute the SQLite read window for a `LoadGroupHistory` request, respecting any prior
+/// window escalation (`min_window`) when earlier clicks hit a full raw window of duplicate rows.
+pub fn compute_local_db_window(have: usize, min_window: usize) -> usize {
+    have.saturating_add(300).max(min_window).max(500)
+}
+
+/// Compute the escalated minimum SQLite window for the next click when a full raw window
+/// (`raw_db_rows >= load_limit`) yielded no additional deduplicated messages (`loaded_len <= have`).
+/// Returns `None` when the window should reset (more messages were delivered or DB is exhausted).
+pub fn next_escalated_db_window(
+    load_limit: usize,
+    raw_db_rows: usize,
+    loaded_len: usize,
+    have: usize,
+) -> Option<usize> {
+    if raw_db_rows >= load_limit && loaded_len <= have {
+        Some(load_limit.saturating_add(300))
+    } else {
+        None
+    }
+}
+
+/// Final UI notification outcome after a `LoadGroupHistory` request finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryLoadOutcome {
+    /// Delivered `added` older messages to the thread.
+    LoadedMore { added: usize },
+    /// Transient network or API failure; never lock out the load-more button.
+    TransientError,
+    /// Group/Cloud history is exhausted both locally and on the server.
+    ReachedStart,
+    /// User explicitly requested older 1-1 DM history and local SQLite is exhausted.
+    DirectChatLocalExhausted,
+    /// Silent completion (for example, auto-hydrate on a 1-1 DM with no extra local rows).
+    Silent,
+}
+
+/// Decide which UI event to emit after a `LoadGroupHistory` run completes.
+///
+/// Local exhaustion is determined by comparing `raw_db_rows < load_limit` (raw SQLite rows
+/// returned before in-memory deduplication) instead of comparing deduped `loaded_len >= COUNT(*)`,
+/// which can stay false forever if any near-duplicate pair was merged in RAM.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_history_load_outcome(
+    is_cloud_backed: bool,
+    user_initiated: bool,
+    have: usize,
+    loaded_len: usize,
+    raw_db_rows: usize,
+    load_limit: usize,
+    server_exhausted: bool,
+    has_api_error: bool,
+) -> HistoryLoadOutcome {
+    if loaded_len > have {
+        return HistoryLoadOutcome::LoadedMore {
+            added: loaded_len - have,
+        };
+    }
+    if has_api_error {
+        return HistoryLoadOutcome::TransientError;
+    }
+    let local_db_exhausted = raw_db_rows < load_limit;
+    if is_cloud_backed && server_exhausted && local_db_exhausted {
+        return HistoryLoadOutcome::ReachedStart;
+    }
+    if !is_cloud_backed && user_initiated && local_db_exhausted {
+        return HistoryLoadOutcome::DirectChatLocalExhausted;
+    }
+    HistoryLoadOutcome::Silent
+}
+
+/// Returns `true` when selecting a thread should trigger a one-shot hydration from SQLite
+/// (and cloud for groups / Cloud của tôi).
+///
+/// `already_hydrated` is tracked separately from `reached_start` so 1-1 DMs with `<= preload_limit`
+/// messages are hydrated once instead of re-triggering on every conversation switch.
+pub fn should_auto_hydrate_thread(
+    switched_thread: bool,
+    current_len: usize,
+    preload_limit: usize,
+    already_hydrated: bool,
+    reached_start: bool,
+) -> bool {
+    (switched_thread || current_len == 0)
+        && current_len <= preload_limit
+        && !already_hydrated
+        && !reached_start
+}
+
 /// The oldest server message id after a merge, or `None` when the page didn't move the cursor
 /// back (the server returned only messages we already had); continuing would loop forever.
 /// Local echoes (`out_*`) are not valid cursors, hence the digits-only filter.
 fn next_cursor(t: &Thread, current: &str) -> Option<String> {
-    let oldest = t
-        .messages
-        .iter()
-        .map(|m| m.id.as_str())
-        .find(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))?;
-    (oldest != current).then(|| oldest.to_string())
+    oldest_server_msg_id(&t.messages).filter(|oldest| oldest != current)
 }
 
 fn require_next_cursor(candidate: Option<String>, current: &str) -> Result<String> {
@@ -2097,30 +2241,86 @@ fn parse_partition(buf: &[u8]) -> Option<ParsedProtoPartition> {
     Some(part)
 }
 
-/// Giải nén payload Sync V2 tự nhận dạng: zstd (28 b5 2f fd) / gzip (1f 8b) /
-/// zlib (78 xx) / raw. Không bao giờ fail — trả nguyên bytes khi không nhận ra.
-pub fn decompress_sync_payload(buf: &[u8]) -> Vec<u8> {
+/// Maximum decompressed size allowed for a single Sync V2 payload (64 MiB).
+pub const MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_bounded_stream<R: std::io::Read>(
+    mut reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Option<usize>> {
     use std::io::Read;
-    if buf.len() >= 4 && buf[0] == 0x28 && buf[1] == 0xb5 && buf[2] == 0x2f && buf[3] == 0xfd {
-        if let Ok(d) = zstd::decode_all(std::io::Cursor::new(buf)) {
-            return d;
+
+    let cap = (max_bytes as u64).saturating_add(1);
+    let mut out = Vec::new();
+    match reader.by_ref().take(cap).read_to_end(&mut out) {
+        Ok(_) => {
+            if out.len() > max_bytes {
+                Err(Some(max_bytes))
+            } else {
+                Ok(out)
+            }
         }
-        return buf.to_vec();
+        Err(_) => Err(None),
+    }
+}
+
+/// Giải nén payload Sync V2 tự nhận dạng: zstd (`28 b5 2f fd`) / gzip (`1f 8b`) /
+/// zlib (`78 xx`) / raw với giới hạn dung lượng đầu ra `max_bytes` để chặn decompression bomb.
+/// Trả về `Err` khi payload nén vượt quá `max_bytes`.
+pub fn try_decompress_sync_payload_with_limit(
+    buf: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if buf.len() >= 4 && buf[0] == 0x28 && buf[1] == 0xb5 && buf[2] == 0x2f && buf[3] == 0xfd {
+        if let Ok(decoder) = zstd::stream::read::Decoder::new(std::io::Cursor::new(buf)) {
+            match read_bounded_stream(decoder, max_bytes) {
+                Ok(d) => return Ok(d),
+                Err(Some(limit)) => {
+                    return Err(format!(
+                        "payload sync zstd vượt quá giới hạn giải nén ({limit} bytes)"
+                    ));
+                }
+                Err(None) => return Ok(buf.to_vec()),
+            }
+        }
+        return Ok(buf.to_vec());
     }
     if buf.len() >= 2 && buf[0] == 0x1f && buf[1] == 0x8b {
-        let mut out = Vec::new();
-        if flate2::read::GzDecoder::new(buf).read_to_end(&mut out).is_ok() {
-            return out;
+        match read_bounded_stream(flate2::read::GzDecoder::new(buf), max_bytes) {
+            Ok(out) => return Ok(out),
+            Err(Some(limit)) => {
+                return Err(format!(
+                    "payload sync gzip vượt quá giới hạn giải nén ({limit} bytes)"
+                ));
+            }
+            Err(None) => return Ok(buf.to_vec()),
         }
-        return buf.to_vec();
     }
     if buf.len() >= 2 && buf[0] == 0x78 {
-        let mut out = Vec::new();
-        if flate2::read::ZlibDecoder::new(buf).read_to_end(&mut out).is_ok() {
-            return out;
+        match read_bounded_stream(flate2::read::ZlibDecoder::new(buf), max_bytes) {
+            Ok(out) => return Ok(out),
+            Err(Some(limit)) => {
+                return Err(format!(
+                    "payload sync zlib vượt quá giới hạn giải nén ({limit} bytes)"
+                ));
+            }
+            Err(None) => {}
         }
     }
-    buf.to_vec()
+    Ok(buf.to_vec())
+}
+
+/// Giải nén payload Sync V2 tự nhận dạng: zstd (28 b5 2f fd) / gzip (1f 8b) /
+/// zlib (78 xx) / raw, giới hạn đầu ra ở [`MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES`].
+/// Trả về rỗng nếu payload nén vượt giới hạn, hoặc trả nguyên bytes khi không nhận ra định dạng nén.
+pub fn decompress_sync_payload(buf: &[u8]) -> Vec<u8> {
+    match try_decompress_sync_payload_with_limit(buf, MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES) {
+        Ok(bytes) => bytes,
+        Err(msg) => {
+            crate::logger::log_error("history_sync::decompress_sync_payload", &msg);
+            Vec::new()
+        }
+    }
 }
 
 pub fn parse_sync_chunk(buf: &[u8]) -> Option<Vec<ParsedProtoPartition>> {
@@ -2986,12 +3186,21 @@ pub(crate) async fn import_sync_v2_messages_inner(
         if res.plaintext.is_empty() {
             anyhow::bail!("giải mã sync trả về rỗng (payload lỗi)");
         }
-        parts.extend_from_slice(&decompress_sync_payload(&res.plaintext));
+        let remaining = MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES.saturating_sub(parts.len());
+        let unpacked = try_decompress_sync_payload_with_limit(&res.plaintext, remaining)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if parts.len().saturating_add(unpacked.len()) > MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES {
+            anyhow::bail!(
+                "tổng dung lượng payload sync vượt quá giới hạn ({} bytes)",
+                MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES
+            );
+        }
+        parts.extend_from_slice(&unpacked);
     }
     let decrypted_bytes = parts;
-    // Nếu batch trả raw còn nén thì Rust tự nhận dạng thêm
-    // (zstd/zlib/gzip — Zalo dùng cả 3 theo HistoryCodec mẫu).
-    let decompressed = decompress_sync_payload(&decrypted_bytes);
+    let decompressed =
+        try_decompress_sync_payload_with_limit(&decrypted_bytes, MAX_SYNC_PAYLOAD_DECOMPRESSED_BYTES)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let partitions = parse_sync_chunk(&decompressed).ok_or_else(|| {
         anyhow::anyhow!(

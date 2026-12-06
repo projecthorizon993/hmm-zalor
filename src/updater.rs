@@ -42,6 +42,30 @@ pub struct DownloadRequest<'a> {
     pub limits: DownloadLimits,
 }
 
+/// Portable install target for the running executable `exe`.
+///
+/// Inside an AppImage, `exe` lives in the read-only mount `$APPDIR`, and the
+/// file to replace is `$APPIMAGE`. The runtime sets both together, so `$APPIMAGE`
+/// is trusted only while `exe` is inside `$APPDIR`; variables inherited from
+/// another AppImage fail that check and `exe` is returned unchanged.
+pub fn portable_install_path(
+    exe: PathBuf,
+    appimage: Option<std::ffi::OsString>,
+    appdir: Option<std::ffi::OsString>,
+) -> PathBuf {
+    match (appimage, appdir) {
+        (Some(image), Some(dir))
+            if Path::new(&image).is_absolute()
+                && Path::new(&dir).is_absolute()
+                && Path::new(&dir).parent().is_some()
+                && exe.starts_with(&dir) =>
+        {
+            PathBuf::from(image)
+        }
+        _ => exe,
+    }
+}
+
 /// Explicit destination selected by the platform adapter, not remote metadata.
 pub enum InstallTarget {
     /// Replace a portable executable and preserve its permissions.

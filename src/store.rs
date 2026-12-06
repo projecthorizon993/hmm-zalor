@@ -1782,17 +1782,18 @@ impl MessageStore {
             .filter(|(d, _)| *d > 0)
     }
     /// Id of the oldest stored server message in a thread, where a history sync resumes from.
-    /// Local ids (`out_*`, `{thread}_{ts}`) are skipped: the server rejects them as cursors.
+    /// Local ids (`out_*`, `{thread}_{ts}`) and `"0"` are skipped: the server rejects them as cursors.
     pub fn oldest_msg_id(&self, thread_id: &str) -> Option<String> {
         self.conn
             .query_row(
                 "SELECT msg_id FROM messages
-                 WHERE thread_id = ?1 AND msg_id <> '' AND msg_id NOT GLOB '*[^0-9]*'
+                 WHERE thread_id = ?1 AND msg_id <> '' AND msg_id <> '0' AND msg_id NOT GLOB '*[^0-9]*'
                  ORDER BY ts ASC LIMIT 1",
                 params![thread_id],
-                |row| row.get(0),
+                |row| row.get::<_, String>(0),
             )
             .ok()
+            .filter(|id| crate::history_sync::is_server_msg_id(id))
     }
 
     /// Retrieve the newest `limit` messages for a thread, ordered by timestamp ascending.
@@ -1894,9 +1895,9 @@ impl MessageStore {
             .collect())
     }
 
-    fn all_threads_with_contact_flag(&self) -> Result<Vec<(StoredThread, bool)>> {
-        // Cột vanish chỉ có sau migration 2; SELECT liệt kê tường minh + fallback PRAGMA
-        // để DB cũ chưa migrate vẫn đọc được (migration chạy ở `open`, đây là lưới an toàn).
+    fn thread_select_columns(&self) -> (&'static str, &'static str, &'static str) {
+        // Vanish, read-point, and contact-name columns were added in later migrations;
+        // check `PRAGMA table_info(threads)` so pre-migration DBs remain readable.
         let cols: Vec<String> = self
             .conn
             .prepare("PRAGMA table_info(threads)")
@@ -1922,33 +1923,61 @@ impl MessageStore {
             "''"
         };
         let c_select = if has_contact_col { "contact_name" } else { "0" };
+        (v_select, r_select, c_select)
+    }
+
+    fn row_to_stored_thread(row: &rusqlite::Row<'_>) -> rusqlite::Result<(StoredThread, bool)> {
+        let is_group_num: i64 = row.get(2).unwrap_or(0);
+        let contact_num: i64 = row.get(7).unwrap_or(0);
+        Ok((
+            StoredThread {
+                thread_id: row.get(0)?,
+                name: row.get(1).unwrap_or_default(),
+                is_group: is_group_num != 0,
+                last_ts: row.get(3).unwrap_or(0),
+                vanish_duration_sec: row.get(4).unwrap_or(0),
+                vanish_started_at_sec: row.get(5).unwrap_or(0),
+                last_read_msg_id: row.get(6).unwrap_or_default(),
+            },
+            contact_num != 0,
+        ))
+    }
+
+    fn all_threads_with_contact_flag(&self) -> Result<Vec<(StoredThread, bool)>> {
+        let (v_select, r_select, c_select) = self.thread_select_columns();
         let sql = format!(
             "SELECT thread_id, name, is_group, last_ts, {v_select}, {r_select}, {c_select}
              FROM threads
              ORDER BY last_ts DESC"
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map([], |row| {
-            let is_group_num: i64 = row.get(2).unwrap_or(0);
-            let contact_num: i64 = row.get(7).unwrap_or(0);
-            Ok((
-                StoredThread {
-                    thread_id: row.get(0)?,
-                    name: row.get(1).unwrap_or_default(),
-                    is_group: is_group_num != 0,
-                    last_ts: row.get(3).unwrap_or(0),
-                    vanish_duration_sec: row.get(4).unwrap_or(0),
-                    vanish_started_at_sec: row.get(5).unwrap_or(0),
-                    last_read_msg_id: row.get(6).unwrap_or_default(),
-                },
-                contact_num != 0,
-            ))
-        })?;
+        let rows = stmt.query_map([], Self::row_to_stored_thread)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    fn thread_with_contact_flag(&self, thread_id: &str) -> Result<Option<(StoredThread, bool)>> {
+        if thread_id.is_empty() || thread_id == "0" {
+            return Ok(None);
+        }
+        let (v_select, r_select, c_select) = self.thread_select_columns();
+        let sql = format!(
+            "SELECT thread_id, name, is_group, last_ts, {v_select}, {r_select}, {c_select}
+             FROM threads
+             WHERE thread_id = ?1
+             LIMIT 1"
+        );
+        match self
+            .conn
+            .query_row(&sql, params![thread_id], Self::row_to_stored_thread)
+        {
+            Ok(row) => Ok(Some(row)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Hydrate `threads` with persisted threads and message history from SQLite.
@@ -2050,23 +2079,78 @@ impl MessageStore {
 
         let mut loaded_count = 0;
         for t in threads.iter_mut() {
-            let before = t.messages.len();
-            let tid = t.id.clone();
-            t.messages.retain(|m| {
-                owner_of
-                    .query_row(params![m.id], |r| r.get::<_, String>(0))
-                    .map_or(true, |owner| owner == tid)
-            });
-            if t.messages.len() != before && t.messages.is_empty() {
-                t.preview.clear();
-                t.time.clear();
-                let _ = self.conn.execute(
-                    "UPDATE threads SET last_ts = 0 WHERE thread_id = ?1",
-                    params![t.id],
-                );
+            let (_, added) = self.hydrate_thread_messages(t, limit_per_thread, &mut owner_of)?;
+            loaded_count += added;
+        }
+        drop(owner_of);
+        tx.commit()?;
+        crate::chat::deduplicate_threads(threads, None);
+        Ok(loaded_count)
+    }
+
+    /// Hydrate a single thread from SQLite without scanning other threads in the database.
+    ///
+    /// Restores persisted thread metadata (name, group flag, vanish timer, read-point) and loads
+    /// up to `limit` newest messages into `thread`. Returns the raw number of SQLite message rows
+    /// returned by the query before in-memory deduplication, so callers can detect local exhaustion
+    /// via `raw_rows < limit` even when RAM dedup merges near-duplicate entries.
+    ///
+    /// # Errors
+    /// Returns an error if SQLite queries or the read transaction fail.
+    pub fn hydrate_single_thread(&self, thread: &mut Thread, limit: usize) -> Result<usize> {
+        if let Some((st, st_contact_name)) = self.thread_with_contact_flag(&thread.id)? {
+            if !st.name.trim().is_empty() {
+                if st_contact_name {
+                    crate::chat::adopt_thread_name(thread, st.name.clone(), true);
+                } else if !thread.presentation.contact_name
+                    && !crate::chat::is_placeholder_thread_name(&st.name, &st.thread_id)
+                    && (thread.name.trim().is_empty()
+                        || crate::chat::is_placeholder_thread_name(&thread.name, &thread.id)
+                        || crate::chat::is_generic_thread_name(&thread.name))
+                {
+                    thread.name = st.name.clone();
+                }
             }
-            let saved_msgs = self.messages_for(&t.id, limit_per_thread)?;
-            for sm in saved_msgs {
+            thread.is_group = thread.is_group || st.is_group;
+            apply_stored_vanish(thread, &st, self);
+            merge_stored_read_point(&mut thread.unread, &st.last_read_msg_id);
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        let mut owner_of = self
+            .conn
+            .prepare("SELECT thread_id FROM messages WHERE msg_id = ?1")?;
+        let (raw_rows, _) = self.hydrate_thread_messages(thread, limit, &mut owner_of)?;
+        drop(owner_of);
+        tx.commit()?;
+        Ok(raw_rows)
+    }
+
+    fn hydrate_thread_messages(
+        &self,
+        t: &mut Thread,
+        limit_per_thread: usize,
+        owner_of: &mut rusqlite::Statement<'_>,
+    ) -> Result<(usize, usize)> {
+        let mut loaded_count = 0;
+        let before = t.messages.len();
+        let tid = t.id.clone();
+        t.messages.retain(|m| {
+            owner_of
+                .query_row(params![m.id], |r| r.get::<_, String>(0))
+                .map_or(true, |owner| owner == tid)
+        });
+        if t.messages.len() != before && t.messages.is_empty() {
+            t.preview.clear();
+            t.time.clear();
+            let _ = self.conn.execute(
+                "UPDATE threads SET last_ts = 0 WHERE thread_id = ?1",
+                params![t.id],
+            );
+        }
+        let saved_msgs = self.messages_for(&t.id, limit_per_thread)?;
+        let raw_rows = saved_msgs.len();
+        for sm in saved_msgs {
                 let time = if sm.ts > 0 {
                     crate::clock::message_time(sm.ts)
                 } else {
@@ -2437,20 +2521,16 @@ impl MessageStore {
                     loaded_count += 1;
                 }
             }
-            if !t.messages.is_empty() {
-                t.messages.sort_by_key(|m| m.ts);
-                if let Some(newest) = t.messages.last() {
-                    if !newest.text.is_empty() {
-                        t.preview = newest.text.replace('\n', " ");
-                        t.time = newest.time.clone();
-                    }
+        if !t.messages.is_empty() {
+            t.messages.sort_by_key(|m| m.ts);
+            if let Some(newest) = t.messages.last() {
+                if !newest.text.is_empty() {
+                    t.preview = newest.text.replace('\n', " ");
+                    t.time = newest.time.clone();
                 }
             }
         }
-        drop(owner_of);
-        tx.commit()?;
-        crate::chat::deduplicate_threads(threads, None);
-        Ok(loaded_count)
+        Ok((raw_rows, loaded_count))
     }
 }
 
