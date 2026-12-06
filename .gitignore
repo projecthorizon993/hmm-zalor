@@ -72,6 +72,8 @@ book/
 docs/superpowers/
 
 # Local agent tooling & skill kit (machine-specific, symlinked paths)
+.worktrees/
+.superpowers/
 .claude/
 .omp/
 .agents/
