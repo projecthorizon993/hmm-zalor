@@ -1067,6 +1067,8 @@ pub enum GuiEvent {
     LockWatchdogTick,
     /// Worker completed credential wipe and session teardown after forgot-passcode sign-out.
     ForgotLockSignedOut,
+    /// Toast notification emitted from background plugin management operations.
+    PluginToast(String),
 }
 
 /// Summary shown when phone sync ends. `phone_error` explains why the phone step
@@ -5783,6 +5785,9 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::ScriptToast { message, .. } => {
                     self.show_toast(self.mask_toast_if_locked("Thông báo mới", message));
+                }
+                GuiEvent::PluginToast(msg) => {
+                    self.show_toast(msg);
                 }
                 GuiEvent::GroupLeft {
                     group_id: _,

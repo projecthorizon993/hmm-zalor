@@ -5481,7 +5481,6 @@ impl ZaloGuiApp {
         let mut reload_requested = false;
         let mut open_dir_requested: Option<std::path::PathBuf> = None;
         let mut toggle_plugin: Option<(String, bool)> = None;
-        let mut toast_msg: Option<String> = None;
 
         egui::Window::new("plugins_window_modal")
             .order(egui::Order::Foreground)
@@ -6020,23 +6019,40 @@ impl ZaloGuiApp {
             });
 
         if reload_requested {
-            if let Some(bus) = crate::plugins::bus() {
-                bus.reload_all();
-                toast_msg = Some("Đã tải lại danh sách plugin".to_string());
+            if let Some(bus) = crate::plugins::bus().cloned() {
+                let tx = self.event_tx.clone();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    bus.reload_all();
+                    let _ = tx.send(GuiEvent::PluginToast(
+                        "Đã tải lại danh sách plugin".to_string(),
+                    ));
+                    ctx.request_repaint();
+                });
             }
         }
         if let Some((name, enabled)) = toggle_plugin {
-            if let Some(bus) = crate::plugins::bus() {
-                if let Err(e) = bus.set_plugin_enabled(&name, enabled) {
-                    toast_msg = Some(format!("Không đổi được trạng thái plugin {name}: {e}"));
-                }
+            if let Some(bus) = crate::plugins::bus().cloned() {
+                let tx = self.event_tx.clone();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let msg = match bus.set_plugin_enabled(&name, enabled) {
+                        Ok(()) => {
+                            if enabled {
+                                format!("Đã bật plugin {name}")
+                            } else {
+                                format!("Đã tắt plugin {name}")
+                            }
+                        }
+                        Err(e) => format!("Không đổi được trạng thái plugin {name}: {e}"),
+                    };
+                    let _ = tx.send(GuiEvent::PluginToast(msg));
+                    ctx.request_repaint();
+                });
             }
         }
         if let Some(dir) = open_dir_requested {
             crate::storage_manager::open_in_file_manager(&dir);
-        }
-        if let Some(msg) = toast_msg {
-            self.show_toast(msg);
         }
 
         if !open {
