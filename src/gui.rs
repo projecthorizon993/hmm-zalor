@@ -2152,6 +2152,7 @@ pub struct ZaloGuiApp {
     plugins_modal_selected: Option<String>,
     plugin_setting_drafts: HashMap<(String, String), String>,
     plugin_setting_loaded: HashSet<String>,
+    plugin_setting_dirty: HashSet<(String, String)>,
     settings_tab: SettingsTab,
     storage_media_expanded: bool,
     notification_authorization: crate::native_notifications::AuthorizationState,
@@ -2606,6 +2607,7 @@ impl ZaloGuiApp {
             plugins_modal_selected: None,
             plugin_setting_drafts: HashMap::new(),
             plugin_setting_loaded: HashSet::new(),
+            plugin_setting_dirty: HashSet::new(),
             settings_tab: SettingsTab::General,
             storage_media_expanded: false,
             notification_authorization: Default::default(),
@@ -5831,9 +5833,10 @@ impl ZaloGuiApp {
                     values,
                 } => {
                     for (k, v) in values {
-                        self.plugin_setting_drafts
-                            .entry((plugin_name.clone(), k))
-                            .or_insert(v);
+                        let key = (plugin_name.clone(), k);
+                        if !self.plugin_setting_dirty.contains(&key) {
+                            self.plugin_setting_drafts.insert(key, v);
+                        }
                     }
                 }
                 GuiEvent::GroupLeft {

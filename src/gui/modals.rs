@@ -5998,7 +5998,7 @@ impl ZaloGuiApp {
                                                     (sel.name.clone(), field.key.clone());
                                                 let val_ref = self
                                                     .plugin_setting_drafts
-                                                    .entry(draft_key)
+                                                    .entry(draft_key.clone())
                                                     .or_insert_with(|| field.default_value.clone());
                                                 match field.kind.as_str() {
                                                     "bool" => {
@@ -6015,6 +6015,8 @@ impl ZaloGuiApp {
                                                             } else {
                                                                 "false".to_string()
                                                             };
+                                                            self.plugin_setting_dirty
+                                                                .insert(draft_key);
                                                         }
                                                     }
                                                     "select" if !field.options.is_empty() => {
@@ -6032,11 +6034,19 @@ impl ZaloGuiApp {
                                                             .selected_text(val_ref.as_str())
                                                             .show_ui(ui, |ui| {
                                                                 for opt in &field.options {
-                                                                    ui.selectable_value(
-                                                                        val_ref,
-                                                                        opt.clone(),
-                                                                        opt,
-                                                                    );
+                                                                    if ui
+                                                                        .selectable_value(
+                                                                            val_ref,
+                                                                            opt.clone(),
+                                                                            opt,
+                                                                        )
+                                                                        .changed()
+                                                                    {
+                                                                        self.plugin_setting_dirty
+                                                                            .insert(
+                                                                                draft_key.clone(),
+                                                                            );
+                                                                    }
                                                                 }
                                                             });
                                                         });
@@ -6048,10 +6058,18 @@ impl ZaloGuiApp {
                                                                     .size(12.0)
                                                                     .color(pal.text_secondary),
                                                             );
-                                                            ui.add(
-                                                                egui::TextEdit::singleline(val_ref)
+                                                            if ui
+                                                                .add(
+                                                                    egui::TextEdit::singleline(
+                                                                        val_ref,
+                                                                    )
                                                                     .desired_width(200.0),
-                                                            );
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                self.plugin_setting_dirty
+                                                                    .insert(draft_key);
+                                                            }
                                                         });
                                                     }
                                                 }
@@ -6147,6 +6165,7 @@ impl ZaloGuiApp {
 
         if reload_requested {
             self.plugin_setting_loaded.clear();
+            self.plugin_setting_dirty.clear();
             if let Some(bus) = crate::plugins::bus().cloned() {
                 let tx = self.event_tx.clone();
                 let ctx = ctx.clone();
@@ -6161,6 +6180,8 @@ impl ZaloGuiApp {
         }
         if let Some((name, enabled)) = toggle_plugin {
             self.plugin_setting_loaded.remove(&name);
+            self.plugin_setting_dirty
+                .retain(|(pname, _)| pname != &name);
             if let Some(bus) = crate::plugins::bus().cloned() {
                 let tx = self.event_tx.clone();
                 let ctx = ctx.clone();
@@ -6181,6 +6202,9 @@ impl ZaloGuiApp {
             }
         }
         if let Some((pname, pairs)) = save_settings_req {
+            for (k, _) in &pairs {
+                self.plugin_setting_dirty.remove(&(pname.clone(), k.clone()));
+            }
             if let Some(bus) = crate::plugins::bus().cloned() {
                 let tx = self.event_tx.clone();
                 let ctx = ctx.clone();

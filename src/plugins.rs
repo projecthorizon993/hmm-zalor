@@ -373,6 +373,21 @@ impl PluginUiRegistry {
             theme_override,
         }
     }
+
+    fn theme_override(&self) -> Option<PluginThemeOverride> {
+        let mut names: Vec<&String> = self.manifests.keys().collect();
+        names.sort();
+        for name in names {
+            if let Some(ov) = self
+                .manifests
+                .get(name)
+                .and_then(|m| m.theme_override.as_ref())
+            {
+                return Some(ov.clone());
+            }
+        }
+        None
+    }
 }
 
 fn json_scalar_to_string(v: &serde_json::Value) -> String {
@@ -2491,7 +2506,7 @@ impl PluginBus {
         self.ui_registry
             .lock()
             .ok()
-            .and_then(|r| r.snapshot().theme_override)
+            .and_then(|r| r.theme_override())
     }
 
     /// Programmatically set or update a top-of-chat banner for a `ui`-permitted plugin.
