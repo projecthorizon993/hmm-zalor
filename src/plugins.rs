@@ -1301,6 +1301,22 @@ impl PluginBus {
     /// Dispatch an event to every enabled plugin, returning structured JSON
     /// values from lifecycle hooks that return non-unit values.
     pub fn emit_with_result(&self, ev: &PluginEvent) -> Vec<(String, serde_json::Value)> {
+        self.emit_with_result_internal(ev, None)
+    }
+
+    /// Dispatch an event to every enabled plugin and return only the actions
+    /// enqueued during this call, leaving `self.actions` untouched.
+    pub fn emit_and_collect_actions(&self, ev: &PluginEvent) -> Vec<PluginAction> {
+        let mut collected = Vec::new();
+        let _ = self.emit_with_result_internal(ev, Some(&mut collected));
+        collected
+    }
+
+    fn emit_with_result_internal(
+        &self,
+        ev: &PluginEvent,
+        mut scoped_actions: Option<&mut Vec<PluginAction>>,
+    ) -> Vec<(String, serde_json::Value)> {
         self.reload_if_changed();
         let mut results = Vec::new();
         let ev_map = ev.to_map();
@@ -1338,7 +1354,7 @@ impl PluginBus {
                         .compile_error
                         .unwrap_or_else(|| "compile: unknown error".to_string());
                     push_log(&logs, &target.name, "error", &err);
-                    Self::flush_run(&logs, &actions, &self.logs, &self.actions);
+                    Self::flush_logs(&logs, &self.logs);
                     outcomes.push(RunOutcome {
                         path: target.path,
                         ran: true,
@@ -1394,7 +1410,14 @@ impl PluginBus {
                         });
                     }
                 }
-                Self::flush_run(&logs, &actions, &self.logs, &self.actions);
+                if let Some(out) = scoped_actions.as_deref_mut() {
+                    Self::flush_logs(&logs, &self.logs);
+                    if let Ok(mut a) = actions.lock() {
+                        out.extend(a.drain(..));
+                    }
+                } else {
+                    Self::flush_run(&logs, &actions, &self.logs, &self.actions);
+                }
             }
 
             if let Ok(mut plugins) = self.plugins.lock() {
@@ -1440,6 +1463,14 @@ impl PluginBus {
             native_targets.sort_by(|a, b| a.0.cmp(&b.0));
             let ev_json = ev.to_json_string();
             let mut native_outcomes = Vec::with_capacity(native_targets.len());
+            let native_scoped = if scoped_actions.is_some() {
+                Some(Arc::new(Mutex::new(Vec::new())))
+            } else {
+                None
+            };
+            let _scoped_guard = native_scoped
+                .as_ref()
+                .map(|sink| native::ScopedActionSinkGuard::new(sink.clone()));
             for (name, manifest_path, rt) in native_targets {
                 match rt.call_event(&ev_json) {
                     Ok(raw) => {
@@ -1457,6 +1488,11 @@ impl PluginBus {
                         push_log(&self.logs, &name, "error", &e);
                         native_outcomes.push((manifest_path, false, Some(e)));
                     }
+                }
+            }
+            if let (Some(sink), Some(out)) = (native_scoped, scoped_actions.as_deref_mut()) {
+                if let Ok(mut a) = sink.lock() {
+                    out.extend(a.drain(..));
                 }
             }
             if let Ok(mut natives) = self.native_plugins.lock() {
@@ -1848,12 +1884,7 @@ impl PluginBus {
         }
     }
 
-    fn flush_run(
-        logs: &Arc<Mutex<Vec<String>>>,
-        actions: &Arc<Mutex<Vec<PluginAction>>>,
-        bus_logs: &Mutex<Vec<String>>,
-        bus_actions: &Mutex<Vec<PluginAction>>,
-    ) {
+    fn flush_logs(logs: &Arc<Mutex<Vec<String>>>, bus_logs: &Mutex<Vec<String>>) {
         if let (Ok(l), Ok(mut all)) = (logs.lock(), bus_logs.lock()) {
             all.extend(l.iter().cloned());
             let excess = all.len().saturating_sub(MAX_LOG_ENTRIES);
@@ -1861,6 +1892,15 @@ impl PluginBus {
                 all.drain(0..excess);
             }
         }
+    }
+
+    fn flush_run(
+        logs: &Arc<Mutex<Vec<String>>>,
+        actions: &Arc<Mutex<Vec<PluginAction>>>,
+        bus_logs: &Mutex<Vec<String>>,
+        bus_actions: &Mutex<Vec<PluginAction>>,
+    ) {
+        Self::flush_logs(logs, bus_logs);
         if let (Ok(a), Ok(mut all)) = (actions.lock(), bus_actions.lock()) {
             all.extend(a.iter().cloned());
         }
@@ -1967,7 +2007,7 @@ pub fn emit_call(
     duration_secs: u64,
 ) -> Vec<PluginAction> {
     if let Some(b) = bus() {
-        b.emit(&PluginEvent::call(
+        return b.emit_and_collect_actions(&PluginEvent::call(
             state,
             call_id,
             peer_id,
@@ -1975,7 +2015,6 @@ pub fn emit_call(
             is_video,
             duration_secs,
         ));
-        return b.drain_actions();
     }
     Vec::new()
 }

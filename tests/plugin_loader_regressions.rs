@@ -470,6 +470,9 @@ fn on_call(ev) {
     fs::write(
         dir.join("msg_only.rhai"),
         r#"# @plugin name=msg_only permissions=messages
+fn on_message(ev) {
+    suppress_notify();
+}
 fn on_call(ev) {
     send_text(ev["peer_id"], "should-not-run");
 }
@@ -480,7 +483,12 @@ fn on_call(ev) {
     let bus = PluginBus::new(dir.clone(), String::new());
     bus.load_all();
 
-    bus.emit(&PluginEvent::call(
+    // Enqueue a message action into the shared bus queue first.
+    bus.emit(&PluginEvent::message(&thread(), &incoming_msg()));
+
+    // emit_and_collect_actions must return only the call hook's actions and leave
+    // the shared message action queue untouched.
+    let actions = bus.emit_and_collect_actions(&PluginEvent::call(
         "incoming",
         "call-42",
         "u100",
@@ -488,7 +496,6 @@ fn on_call(ev) {
         true,
         0,
     ));
-    let actions = bus.drain_actions();
     assert_eq!(actions.len(), 3);
     assert_eq!(actions[0].kind, "reject_call");
     assert_eq!(actions[0].thread_id, "call-42");
@@ -496,6 +503,10 @@ fn on_call(ev) {
     assert_eq!(actions[1].thread_id, "u100");
     assert_eq!(actions[1].text, "Busy right now");
     assert_eq!(actions[2].kind, "suppress_call_ring");
+
+    let shared = bus.drain_actions();
+    assert_eq!(shared.len(), 1);
+    assert_eq!(shared[0].kind, "suppress_notify");
 
     let _ = fs::remove_dir_all(&dir);
 }

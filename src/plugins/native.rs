@@ -20,6 +20,33 @@ use crate::plugins::{
 
 const MAX_NATIVE_OUTBOX: usize = 256;
 
+std::thread_local! {
+    static SCOPED_NATIVE_ACTIONS: std::cell::RefCell<Option<Arc<Mutex<Vec<PluginAction>>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard that routes `host_dispatch_action` on the current thread to a
+/// scoped action vector instead of the shared `PluginBus.actions` queue.
+pub(crate) struct ScopedActionSinkGuard {
+    prev: Option<Arc<Mutex<Vec<PluginAction>>>>,
+}
+
+impl ScopedActionSinkGuard {
+    pub fn new(sink: Arc<Mutex<Vec<PluginAction>>>) -> Self {
+        let prev = SCOPED_NATIVE_ACTIONS.with(|cell| cell.borrow_mut().replace(sink));
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedActionSinkGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        SCOPED_NATIVE_ACTIONS.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
 /// Shared host state passed through `CtdozHostApi::host_ctx`.
 pub(crate) struct NativeHostState {
     pub db_path: Arc<Mutex<String>>,
@@ -786,7 +813,9 @@ unsafe extern "C" fn host_dispatch_action(
         _ => return CTDOZ_ABI_ERR_INVALID,
     };
 
-    let Ok(mut outbox) = state.actions.lock() else {
+    let scoped_sink = SCOPED_NATIVE_ACTIONS.with(|cell| cell.borrow().clone());
+    let target_actions = scoped_sink.as_ref().unwrap_or(&state.actions);
+    let Ok(mut outbox) = target_actions.lock() else {
         return CTDOZ_ABI_ERR_INTERNAL;
     };
     if outbox.len() >= MAX_NATIVE_OUTBOX {
