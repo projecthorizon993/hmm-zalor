@@ -14,7 +14,9 @@ use crate::plugins::abi::{
     CtdozPluginVTable, CTDOZ_ABI_ERR_INTERNAL, CTDOZ_ABI_ERR_INVALID, CTDOZ_ABI_ERR_PERMISSION,
     CTDOZ_ABI_OK, CTDOZ_PLUGIN_ABI_VERSION, CTDOZ_PLUGIN_INIT_SYMBOL,
 };
-use crate::plugins::{push_log, PluginAction, PluginPermission, PLUGIN_KV_THREAD};
+use crate::plugins::{
+    normalize_command, push_log, PluginAction, PluginPermission, PLUGIN_KV_THREAD,
+};
 
 const MAX_NATIVE_OUTBOX: usize = 256;
 
@@ -35,6 +37,7 @@ struct NativeManifest {
     abi_version: u32,
     description: String,
     permissions: Vec<String>,
+    commands: Vec<String>,
 }
 
 impl Default for NativeManifest {
@@ -47,6 +50,7 @@ impl Default for NativeManifest {
             abi_version: CTDOZ_PLUGIN_ABI_VERSION,
             description: String::new(),
             permissions: Vec::new(),
+            commands: Vec::new(),
         }
     }
 }
@@ -293,6 +297,7 @@ pub(crate) struct NativePlugin {
     pub version: String,
     pub description: String,
     pub permissions: Vec<PluginPermission>,
+    pub commands: Vec<String>,
     pub manifest_path: PathBuf,
     pub lib_path: PathBuf,
     pub abi_version: u32,
@@ -364,12 +369,23 @@ impl NativePlugin {
             let mtime = std::fs::metadata(&manifest_path)
                 .and_then(|m| m.modified())
                 .ok();
+            let mut commands = Vec::new();
+            for raw_cmd in &manifest.commands {
+                let norm = normalize_command(raw_cmd);
+                if !norm.is_empty()
+                    && !norm.chars().any(char::is_whitespace)
+                    && !commands.contains(&norm)
+                {
+                    commands.push(norm);
+                }
+            }
 
             out.push(NativePlugin {
                 name,
                 version,
                 description: manifest.description,
                 permissions,
+                commands,
                 manifest_path,
                 lib_path,
                 abi_version: manifest.abi_version,
@@ -629,12 +645,12 @@ unsafe extern "C" fn host_dispatch_action(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .trim();
-    if thread_id.is_empty() {
-        return CTDOZ_ABI_ERR_INVALID;
-    }
 
     let action = match kind {
         "send" => {
+            if thread_id.is_empty() {
+                return CTDOZ_ABI_ERR_INVALID;
+            }
             let text = val
                 .get("text")
                 .and_then(|v| v.as_str())
@@ -651,6 +667,9 @@ unsafe extern "C" fn host_dispatch_action(
             }
         }
         "sticker" => {
+            if thread_id.is_empty() {
+                return CTDOZ_ABI_ERR_INVALID;
+            }
             let sticker_id = val.get("sticker_id").and_then(|v| v.as_u64()).unwrap_or(0);
             let sticker_cate_id = val
                 .get("sticker_cate_id")
@@ -669,6 +688,58 @@ unsafe extern "C" fn host_dispatch_action(
                 ..Default::default()
             }
         }
+        "reply" => {
+            let reply_to = val
+                .get("reply_to_msg_id")
+                .or_else(|| val.get("msg_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let text = val
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if thread_id.is_empty() || reply_to.is_empty() || text.is_empty() {
+                return CTDOZ_ABI_ERR_INVALID;
+            }
+            PluginAction {
+                kind: "reply".to_string(),
+                thread_id: thread_id.to_string(),
+                reply_to_msg_id: reply_to.to_string(),
+                text: text.chars().take(2000).collect(),
+                ..Default::default()
+            }
+        }
+        "react" => {
+            let msg_id = val
+                .get("reply_to_msg_id")
+                .or_else(|| val.get("msg_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let reaction = val
+                .get("reaction")
+                .or_else(|| val.get("emoji"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if thread_id.is_empty() || msg_id.is_empty() || reaction.is_empty() {
+                return CTDOZ_ABI_ERR_INVALID;
+            }
+            PluginAction {
+                kind: "react".to_string(),
+                thread_id: thread_id.to_string(),
+                reply_to_msg_id: msg_id.to_string(),
+                reaction: reaction.to_string(),
+                ..Default::default()
+            }
+        }
+        "suppress_notify" => PluginAction {
+            kind: "suppress_notify".to_string(),
+            thread_id: thread_id.to_string(),
+            ..Default::default()
+        },
         _ => return CTDOZ_ABI_ERR_INVALID,
     };
 

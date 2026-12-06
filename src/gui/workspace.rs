@@ -9515,6 +9515,29 @@ impl ZaloGuiApp {
                                                         is_group,
                                                     });
                                                 }
+                                            } else if let Some((cmd, args)) = text
+                                                .strip_prefix('/')
+                                                .and_then(|rest| {
+                                                    let mut parts =
+                                                        rest.splitn(2, char::is_whitespace);
+                                                    let cmd = parts.next().unwrap_or("").trim();
+                                                    let args = parts.next().unwrap_or("").trim();
+                                                    if !cmd.is_empty()
+                                                        && crate::plugins::bus()
+                                                            .is_some_and(|b| b.has_command(cmd))
+                                                    {
+                                                        Some((cmd.to_string(), args.to_string()))
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                            {
+                                                let _ = tx.send(WorkerCmd::RunPluginCommand {
+                                                    to_id: thread_id.clone(),
+                                                    cmd,
+                                                    args,
+                                                    is_group,
+                                                });
                                             } else if let Some(quoted) = quoted {
                                                 let _ = tx.send(WorkerCmd::SendQuote {
                                                     to_id: thread_id.clone(),

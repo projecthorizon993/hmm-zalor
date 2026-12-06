@@ -15,6 +15,7 @@ pub mod abi;
 mod native;
 pub mod state;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
@@ -49,6 +50,9 @@ pub struct PluginEvent {
     pub text: String,
     pub ts: i64,
     pub outgoing: bool,
+    pub is_reply: bool,
+    pub command: String,
+    pub args: String,
 }
 
 impl PluginEvent {
@@ -64,6 +68,8 @@ impl PluginEvent {
             text: msg.text.clone(),
             ts: msg.ts,
             outgoing: msg.is_outgoing,
+            is_reply: msg.reply_to_id.is_some(),
+            ..Default::default()
         }
     }
 
@@ -81,6 +87,9 @@ impl PluginEvent {
         m.insert("text".into(), Dynamic::from(self.text.clone()));
         m.insert("ts".into(), Dynamic::from(self.ts));
         m.insert("outgoing".into(), Dynamic::from(self.outgoing));
+        m.insert("is_reply".into(), Dynamic::from(self.is_reply));
+        m.insert("command".into(), Dynamic::from(self.command.clone()));
+        m.insert("args".into(), Dynamic::from(self.args.clone()));
         m
     }
 
@@ -95,19 +104,31 @@ impl PluginEvent {
             "text": self.text,
             "ts": self.ts,
             "outgoing": self.outgoing,
+            "is_reply": self.is_reply,
+            "command": self.command,
+            "args": self.args,
         })
         .to_string()
     }
+}
+
+/// Result of running the `on_send` plugin pipeline on a user-initiated message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendHookResult {
+    Allow(String),
+    Cancel(String),
 }
 
 /// One action a plugin asked the app to perform. Drained by the worker and
 /// translated into `WorkerCmd`s, so all traffic still uses the standard path.
 #[derive(Debug, Clone, Default)]
 pub struct PluginAction {
-    /// `send` (text) or `sticker`.
+    /// `send`, `sticker`, `reply`, `react`, or `suppress_notify`.
     pub kind: String,
     pub thread_id: String,
     pub text: String,
+    pub reply_to_msg_id: String,
+    pub reaction: String,
     pub sticker_id: u64,
     pub sticker_cate_id: u64,
     pub sticker_type: u32,
@@ -186,6 +207,8 @@ struct LoadedPlugin {
     version: String,
     description: String,
     permissions: Vec<PluginPermission>,
+    manifest_commands: Vec<String>,
+    registered_commands: Vec<String>,
     path: PathBuf,
     mtime: Option<SystemTime>,
     ast: Option<AST>,
@@ -220,6 +243,7 @@ struct PluginManifest {
     enabled: bool,
     description: String,
     permissions: Vec<PluginPermission>,
+    commands: Vec<String>,
 }
 
 fn split_manifest_tokens(meta: &str) -> Vec<(String, String)> {
@@ -279,6 +303,7 @@ fn parse_manifest(code: &str, fallback_name: &str) -> PluginManifest {
     let mut enabled = true;
     let mut description = String::new();
     let mut permissions: Option<Vec<PluginPermission>> = None;
+    let mut commands: Vec<String> = Vec::new();
 
     for line in code.lines() {
         let t = line.trim();
@@ -294,6 +319,17 @@ fn parse_manifest(code: &str, fallback_name: &str) -> PluginManifest {
                         "enabled" => enabled = !matches!(v.as_str(), "false" | "0" | "no"),
                         "description" => description = v,
                         "permissions" => permissions = Some(PluginPermission::parse_list(&v)),
+                        "commands" => {
+                            for raw in v.split(',') {
+                                let norm = normalize_command(raw);
+                                if !norm.is_empty()
+                                    && !norm.chars().any(char::is_whitespace)
+                                    && !commands.contains(&norm)
+                                {
+                                    commands.push(norm);
+                                }
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -308,7 +344,12 @@ fn parse_manifest(code: &str, fallback_name: &str) -> PluginManifest {
         enabled,
         description,
         permissions: permissions.unwrap_or_else(|| vec![PluginPermission::Messages]),
+        commands,
     }
+}
+
+fn normalize_command(raw: &str) -> String {
+    raw.trim().trim_start_matches('/').to_ascii_lowercase()
 }
 
 pub(crate) fn push_log(logs: &Arc<Mutex<Vec<String>>>, plugin: &str, level: &str, msg: &str) {
@@ -366,6 +407,7 @@ fn build_engine(
     db_path: Arc<Mutex<String>>,
     actions: Arc<Mutex<Vec<PluginAction>>>,
     logs: Arc<Mutex<Vec<String>>>,
+    commands_out: Option<Arc<Mutex<Vec<String>>>>,
 ) -> Engine {
     let mut engine = build_compile_engine();
     engine.set_max_operations(MAX_OPERATIONS);
@@ -496,6 +538,92 @@ fn build_engine(
     engine.register_fn("now_day", || -> String {
         chrono::Local::now().format("%Y-%m-%d").to_string()
     });
+    {
+        let actions = actions.clone();
+        engine.register_fn(
+            "reply_text",
+            move |tid: &str, msg_id: &str, text: &str| -> bool {
+                let tid = tid.trim();
+                let msg_id = msg_id.trim();
+                let t = text.trim();
+                if tid.is_empty() || msg_id.is_empty() || t.is_empty() {
+                    return false;
+                }
+                let short: String = t.chars().take(2000).collect();
+                if let Ok(mut a) = actions.lock() {
+                    if a.len() < MAX_ACTIONS_PER_RUN {
+                        a.push(PluginAction {
+                            kind: "reply".into(),
+                            thread_id: tid.to_string(),
+                            reply_to_msg_id: msg_id.to_string(),
+                            text: short,
+                            ..Default::default()
+                        });
+                        return true;
+                    }
+                }
+                false
+            },
+        );
+    }
+    {
+        let actions = actions.clone();
+        engine.register_fn(
+            "react_msg",
+            move |tid: &str, msg_id: &str, emoji: &str| -> bool {
+                let tid = tid.trim();
+                let msg_id = msg_id.trim();
+                let emoji = emoji.trim();
+                if tid.is_empty() || msg_id.is_empty() || emoji.is_empty() {
+                    return false;
+                }
+                if let Ok(mut a) = actions.lock() {
+                    if a.len() < MAX_ACTIONS_PER_RUN {
+                        a.push(PluginAction {
+                            kind: "react".into(),
+                            thread_id: tid.to_string(),
+                            reply_to_msg_id: msg_id.to_string(),
+                            reaction: emoji.to_string(),
+                            ..Default::default()
+                        });
+                        return true;
+                    }
+                }
+                false
+            },
+        );
+    }
+    {
+        let actions = actions.clone();
+        engine.register_fn("suppress_notify", move || -> bool {
+            if let Ok(mut a) = actions.lock() {
+                if a.len() < MAX_ACTIONS_PER_RUN {
+                    a.push(PluginAction {
+                        kind: "suppress_notify".into(),
+                        ..Default::default()
+                    });
+                    return true;
+                }
+            }
+            false
+        });
+    }
+    engine.register_fn("register_command", move |cmd: &str| -> bool {
+        let norm = normalize_command(cmd);
+        if norm.is_empty() || norm.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let Some(ref out) = commands_out else {
+            return false;
+        };
+        if let Ok(mut list) = out.lock() {
+            if !list.contains(&norm) {
+                list.push(norm);
+            }
+            return true;
+        }
+        false
+    });
     engine
 }
 
@@ -510,6 +638,7 @@ pub struct PluginBus {
     native_host: Arc<NativeHostState>,
     actions: Arc<Mutex<Vec<PluginAction>>>,
     logs: Arc<Mutex<Vec<String>>>,
+    commands: Mutex<HashMap<String, String>>,
 }
 
 impl PluginBus {
@@ -541,6 +670,7 @@ impl PluginBus {
             native_host,
             actions,
             logs,
+            commands: Mutex::new(HashMap::new()),
         }
     }
 
@@ -605,6 +735,8 @@ impl PluginBus {
             version: manifest.version,
             description: manifest.description,
             permissions: manifest.permissions,
+            manifest_commands: manifest.commands,
+            registered_commands: Vec::new(),
             path: path.to_path_buf(),
             mtime,
             ast,
@@ -624,15 +756,23 @@ impl PluginBus {
             return;
         }
         let db_path = self.db_path.lock().map(|d| d.clone()).unwrap_or_default();
-        let mut outcomes: Vec<(PathBuf, Option<String>)> = Vec::with_capacity(targets.len());
+        let mut outcomes: Vec<(PathBuf, Option<String>, Vec<String>)> =
+            Vec::with_capacity(targets.len());
         for target in targets {
             let Some(ast) = target.ast else {
                 continue;
             };
             let actions: Arc<Mutex<Vec<PluginAction>>> = Arc::new(Mutex::new(Vec::new()));
             let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let cmds_out: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let db = Arc::new(Mutex::new(db_path.clone()));
-            let engine = build_engine(&target.name, db, actions.clone(), logs.clone());
+            let engine = build_engine(
+                &target.name,
+                db,
+                actions.clone(),
+                logs.clone(),
+                Some(cmds_out.clone()),
+            );
             let mut scope = Scope::new();
             scope.push("plugin_name", target.name.clone());
             let err = match engine.call_fn::<Dynamic>(&mut scope, &ast, "on_load", ()) {
@@ -644,13 +784,17 @@ impl PluginBus {
                 }
             };
             Self::flush_run(&logs, &actions, &self.logs, &self.actions);
-            outcomes.push((target.path, err));
+            let reg_cmds = cmds_out.lock().map(|c| c.clone()).unwrap_or_default();
+            outcomes.push((target.path, err, reg_cmds));
         }
 
         if let Ok(mut plugins) = self.plugins.lock() {
-            for (path, err) in outcomes {
+            for (path, err, reg_cmds) in outcomes {
                 if let Some(p) = plugins.iter_mut().find(|p| p.path == path) {
                     p.loaded_hook_ran = true;
+                    if err.is_none() {
+                        p.registered_commands = reg_cmds;
+                    }
                     if let Some(msg) = err {
                         p.errors += 1;
                         p.last_error = msg;
@@ -658,6 +802,60 @@ impl PluginBus {
                             p.error_disabled = true;
                         }
                     }
+                }
+            }
+        }
+    }
+
+    fn rebuild_commands(&self) {
+        let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+        if let Ok(ps) = self.plugins.lock() {
+            for p in ps.iter() {
+                if !p.enabled || p.error_disabled {
+                    continue;
+                }
+                let mut cmds = p.manifest_commands.clone();
+                for c in &p.registered_commands {
+                    if !cmds.contains(c) {
+                        cmds.push(c.clone());
+                    }
+                }
+                if !cmds.is_empty() {
+                    entries.push((p.name.clone(), cmds));
+                }
+            }
+        }
+        if let Ok(ns) = self.native_plugins.lock() {
+            for n in ns.iter() {
+                if !n.enabled || n.error_disabled || n.commands.is_empty() {
+                    continue;
+                }
+                entries.push((n.name.clone(), n.commands.clone()));
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let Ok(mut map) = self.commands.lock() else {
+            return;
+        };
+        map.clear();
+        for (owner, cmds) in entries {
+            for cmd in cmds {
+                let norm = normalize_command(&cmd);
+                if norm.is_empty() || norm.chars().any(char::is_whitespace) {
+                    continue;
+                }
+                if let Some(existing) = map.get(&norm) {
+                    if existing != &owner {
+                        push_log(
+                            &self.logs,
+                            &owner,
+                            "warn",
+                            &format!("command '/{norm}' already registered by '{existing}'"),
+                        );
+                    }
+                } else {
+                    map.insert(norm, owner.clone());
                 }
             }
         }
@@ -730,6 +928,7 @@ impl PluginBus {
             }
         }
         self.run_native_on_load(native_on_load);
+        self.rebuild_commands();
     }
 
     fn scan_native_manifests(&self) -> Vec<NativePlugin> {
@@ -811,6 +1010,7 @@ impl PluginBus {
             if let Some(target) = on_load_target {
                 self.run_on_load_hooks(vec![target]);
             }
+            self.rebuild_commands();
             return Ok(());
         }
 
@@ -866,6 +1066,7 @@ impl PluginBus {
             }
         }
         self.run_native_on_load(native_on_load);
+        self.rebuild_commands();
         Ok(())
     }
 
@@ -875,12 +1076,17 @@ impl PluginBus {
         let files = self.scan_files();
         let state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
         let mut on_load_targets = Vec::new();
+        let mut changed_any = false;
         {
             let mut plugins = match self.plugins.lock() {
                 Ok(p) => p,
                 Err(_) => return,
             };
+            let before_len = plugins.len();
             plugins.retain(|p| files.iter().any(|(fp, _)| *fp == p.path));
+            if plugins.len() != before_len {
+                changed_any = true;
+            }
             for (path, mtime) in &files {
                 let existing = plugins.iter().find(|p| p.path == *path);
                 let changed = match existing {
@@ -890,6 +1096,7 @@ impl PluginBus {
                 if !changed {
                     continue;
                 }
+                changed_any = true;
                 if let Some(mut p) = self.load_file(path, &state) {
                     if let Some(old) = existing {
                         p.runs = old.runs;
@@ -916,11 +1123,15 @@ impl PluginBus {
         let discovered = self.scan_native_manifests();
         let mut native_on_load = Vec::new();
         if let Ok(mut natives) = self.native_plugins.lock() {
+            let before_len = natives.len();
             natives.retain(|n| {
                 discovered
                     .iter()
                     .any(|d| d.manifest_path == n.manifest_path)
             });
+            if natives.len() != before_len {
+                changed_any = true;
+            }
             for mut d in discovered {
                 let existing = natives.iter().find(|n| n.manifest_path == d.manifest_path);
                 if let Some(old) = existing {
@@ -929,6 +1140,7 @@ impl PluginBus {
                     }
                     d.runs = old.runs;
                 }
+                changed_any = true;
                 let should_enable =
                     state.is_enabled(&d.name, false) && state.is_native_opted_in(&d.name);
                 if should_enable {
@@ -960,6 +1172,9 @@ impl PluginBus {
             }
         }
         self.run_native_on_load(native_on_load);
+        if changed_any {
+            self.rebuild_commands();
+        }
     }
 
     /// Receiver entry point: run every enabled plugin against one event and
@@ -1021,7 +1236,7 @@ impl PluginBus {
                     continue;
                 }
 
-                let engine = build_engine(&target.name, db, actions.clone(), logs.clone());
+                let engine = build_engine(&target.name, db, actions.clone(), logs.clone(), None);
                 let mut scope = Scope::new();
                 scope.push("ev", Dynamic::from(ev_map.clone()));
                 scope.push("plugin_name", target.name.clone());
@@ -1145,6 +1360,368 @@ impl PluginBus {
         }
 
         results
+    }
+
+    /// Run `on_send` hooks for enabled plugins with `Messages` permission in
+    /// alphabetical-by-ID order. Each plugin sees the previous plugin's
+    /// rewritten text; returning `action == "cancel"` short-circuits immediately.
+    pub fn run_on_send(&self, thread_id: &str, text: &str, is_group: bool) -> SendHookResult {
+        self.reload_if_changed();
+        enum SendTarget {
+            Rhai(RunTarget),
+            Native(String, PathBuf, Arc<native::NativeRuntime>),
+        }
+        impl SendTarget {
+            fn name(&self) -> &str {
+                match self {
+                    Self::Rhai(t) => &t.name,
+                    Self::Native(name, _, _) => name,
+                }
+            }
+        }
+
+        let mut targets: Vec<SendTarget> = Vec::new();
+        if let Ok(ps) = self.plugins.lock() {
+            for p in ps.iter() {
+                if p.enabled
+                    && !p.error_disabled
+                    && p.hooks.on_send
+                    && p.permissions.contains(&PluginPermission::Messages)
+                {
+                    targets.push(SendTarget::Rhai(RunTarget {
+                        path: p.path.clone(),
+                        name: p.name.clone(),
+                        ast: p.ast.clone(),
+                        compile_error: p.compile_error.clone(),
+                        hooks: p.hooks.clone(),
+                    }));
+                }
+            }
+        }
+        if let Ok(ns) = self.native_plugins.lock() {
+            for n in ns.iter() {
+                if n.enabled
+                    && !n.error_disabled
+                    && n.permissions.contains(&PluginPermission::Messages)
+                {
+                    if let Some(rt) = n.runtime() {
+                        targets.push(SendTarget::Native(
+                            n.name.clone(),
+                            n.manifest_path.clone(),
+                            rt,
+                        ));
+                    }
+                }
+            }
+        }
+        if targets.is_empty() {
+            return SendHookResult::Allow(text.to_string());
+        }
+        targets.sort_by(|a, b| a.name().cmp(b.name()));
+
+        let mut current_text = text.to_string();
+        let db_path = self.db_path.lock().map(|d| d.clone()).unwrap_or_default();
+        let mut rhai_outcomes: Vec<RunOutcome> = Vec::new();
+        let mut native_outcomes: Vec<(PathBuf, bool, Option<String>)> = Vec::new();
+        let mut cancel_reason: Option<String> = None;
+
+        for target in targets {
+            let ev = PluginEvent {
+                kind: "send".into(),
+                thread_id: thread_id.to_string(),
+                is_group,
+                text: current_text.clone(),
+                outgoing: true,
+                ..Default::default()
+            };
+            let ret_val: Option<serde_json::Value> = match target {
+                SendTarget::Rhai(t) => {
+                    let actions: Arc<Mutex<Vec<PluginAction>>> = Arc::new(Mutex::new(Vec::new()));
+                    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+                    let db = Arc::new(Mutex::new(db_path.clone()));
+                    let Some(ast) = t.ast else {
+                        let err = t
+                            .compile_error
+                            .unwrap_or_else(|| "compile: unknown error".to_string());
+                        push_log(&logs, &t.name, "error", &err);
+                        Self::flush_run(&logs, &actions, &self.logs, &self.actions);
+                        rhai_outcomes.push(RunOutcome {
+                            path: t.path,
+                            ran: true,
+                            ok: false,
+                            error: Some(err),
+                        });
+                        continue;
+                    };
+                    let engine =
+                        build_engine(&t.name, db, actions.clone(), logs.clone(), None);
+                    let ev_map = ev.to_map();
+                    let mut scope = Scope::new();
+                    scope.push("ev", Dynamic::from(ev_map.clone()));
+                    scope.push("plugin_name", t.name.clone());
+                    let out = match engine.call_fn::<Dynamic>(
+                        &mut scope,
+                        &ast,
+                        "on_send",
+                        (Dynamic::from(ev_map),),
+                    ) {
+                        Ok(val) => {
+                            rhai_outcomes.push(RunOutcome {
+                                path: t.path,
+                                ran: true,
+                                ok: true,
+                                error: None,
+                            });
+                            if val.is_unit() {
+                                None
+                            } else {
+                                Some(dynamic_to_json(val))
+                            }
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            push_log(&logs, &t.name, "error", &msg);
+                            rhai_outcomes.push(RunOutcome {
+                                path: t.path,
+                                ran: true,
+                                ok: false,
+                                error: Some(msg),
+                            });
+                            None
+                        }
+                    };
+                    Self::flush_run(&logs, &actions, &self.logs, &self.actions);
+                    out
+                }
+                SendTarget::Native(name, manifest_path, rt) => {
+                    match rt.call_event(&ev.to_json_string()) {
+                        Ok(raw) => {
+                            native_outcomes.push((manifest_path, true, None));
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty() {
+                                None
+                            } else {
+                                serde_json::from_str::<serde_json::Value>(trimmed).ok()
+                            }
+                        }
+                        Err(e) => {
+                            push_log(&self.logs, &name, "error", &e);
+                            native_outcomes.push((manifest_path, false, Some(e)));
+                            None
+                        }
+                    }
+                }
+            };
+
+            if let Some(val) = ret_val {
+                match val.get("action").and_then(|v| v.as_str()).unwrap_or("") {
+                    "cancel" => {
+                        let reason = val
+                            .get("reason")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        cancel_reason = Some(reason);
+                        break;
+                    }
+                    "modify" => {
+                        if let Some(new_text) = val.get("text").and_then(|v| v.as_str()) {
+                            current_text = new_text.to_string();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !rhai_outcomes.is_empty() {
+            if let Ok(mut plugins) = self.plugins.lock() {
+                for outcome in rhai_outcomes {
+                    if !outcome.ran {
+                        continue;
+                    }
+                    if let Some(p) = plugins.iter_mut().find(|p| p.path == outcome.path) {
+                        p.runs += 1;
+                        if outcome.ok {
+                            p.errors = 0;
+                            p.last_error.clear();
+                        } else {
+                            p.errors += 1;
+                            p.last_error = outcome.error.unwrap_or_default();
+                            if p.errors >= MAX_CONSECUTIVE_ERRORS {
+                                p.error_disabled = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !native_outcomes.is_empty() {
+            if let Ok(mut natives) = self.native_plugins.lock() {
+                for (manifest_path, ok, err) in native_outcomes {
+                    if let Some(np) = natives
+                        .iter_mut()
+                        .find(|n| n.manifest_path == manifest_path)
+                    {
+                        np.runs += 1;
+                        if ok {
+                            np.errors = 0;
+                            np.last_error.clear();
+                        } else {
+                            np.errors += 1;
+                            np.last_error = err.unwrap_or_default();
+                            if np.errors >= MAX_CONSECUTIVE_ERRORS {
+                                np.error_disabled = true;
+                                np.enabled = false;
+                                np.unload();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(reason) = cancel_reason {
+            SendHookResult::Cancel(reason)
+        } else {
+            SendHookResult::Allow(current_text)
+        }
+    }
+
+    /// Return `true` if an enabled plugin currently owns `/cmd` (or `cmd`).
+    pub fn has_command(&self, cmd: &str) -> bool {
+        let norm = normalize_command(cmd);
+        if norm.is_empty() {
+            return false;
+        }
+        self.commands
+            .lock()
+            .map(|c| c.contains_key(&norm))
+            .unwrap_or(false)
+    }
+
+    /// Dispatch a `/slash` command to the enabled plugin that registered it.
+    pub fn run_command(&self, thread_id: &str, cmd: &str, args: &str, is_group: bool) {
+        self.reload_if_changed();
+        let norm = normalize_command(cmd);
+        if norm.is_empty() {
+            return;
+        }
+        let owner = match self.commands.lock() {
+            Ok(c) => c.get(&norm).cloned(),
+            Err(_) => None,
+        };
+        let Some(owner) = owner else {
+            return;
+        };
+
+        let text = if args.trim().is_empty() {
+            format!("/{norm}")
+        } else {
+            format!("/{norm} {}", args.trim())
+        };
+        let ev = PluginEvent {
+            kind: "command".into(),
+            thread_id: thread_id.to_string(),
+            is_group,
+            text,
+            command: norm,
+            args: args.to_string(),
+            ..Default::default()
+        };
+
+        let rhai_target: Option<RunTarget> = self.plugins.lock().ok().and_then(|ps| {
+            ps.iter()
+                .find(|p| p.name == owner && p.enabled && !p.error_disabled && p.hooks.on_command)
+                .map(|p| RunTarget {
+                    path: p.path.clone(),
+                    name: p.name.clone(),
+                    ast: p.ast.clone(),
+                    compile_error: p.compile_error.clone(),
+                    hooks: p.hooks.clone(),
+                })
+        });
+        if let Some(target) = rhai_target {
+            if let Some(ast) = target.ast {
+                let db_path = self.db_path.lock().map(|d| d.clone()).unwrap_or_default();
+                let actions: Arc<Mutex<Vec<PluginAction>>> = Arc::new(Mutex::new(Vec::new()));
+                let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+                let db = Arc::new(Mutex::new(db_path));
+                let engine =
+                    build_engine(&target.name, db, actions.clone(), logs.clone(), None);
+                let ev_map = ev.to_map();
+                let mut scope = Scope::new();
+                scope.push("ev", Dynamic::from(ev_map.clone()));
+                scope.push("plugin_name", target.name.clone());
+                let res = engine.call_fn::<Dynamic>(
+                    &mut scope,
+                    &ast,
+                    "on_command",
+                    (Dynamic::from(ev_map),),
+                );
+                let err = match res {
+                    Ok(_) => None,
+                    Err(e) => {
+                        let msg = e.to_string();
+                        push_log(&logs, &target.name, "error", &msg);
+                        Some(msg)
+                    }
+                };
+                Self::flush_run(&logs, &actions, &self.logs, &self.actions);
+                if let Ok(mut plugins) = self.plugins.lock() {
+                    if let Some(p) = plugins.iter_mut().find(|p| p.path == target.path) {
+                        p.runs += 1;
+                        if let Some(msg) = err {
+                            p.errors += 1;
+                            p.last_error = msg;
+                            if p.errors >= MAX_CONSECUTIVE_ERRORS {
+                                p.error_disabled = true;
+                            }
+                        } else {
+                            p.errors = 0;
+                            p.last_error.clear();
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        let native_target = self.native_plugins.lock().ok().and_then(|ns| {
+            ns.iter()
+                .find(|n| n.name == owner && n.enabled && !n.error_disabled)
+                .and_then(|n| n.runtime().map(|rt| (n.manifest_path.clone(), rt)))
+        });
+        if let Some((manifest_path, rt)) = native_target {
+            let res = rt.call_event(&ev.to_json_string());
+            let err = match res {
+                Ok(_) => None,
+                Err(e) => {
+                    push_log(&self.logs, &owner, "error", &e);
+                    Some(e)
+                }
+            };
+            if let Ok(mut natives) = self.native_plugins.lock() {
+                if let Some(np) = natives
+                    .iter_mut()
+                    .find(|n| n.manifest_path == manifest_path)
+                {
+                    np.runs += 1;
+                    if let Some(msg) = err {
+                        np.errors += 1;
+                        np.last_error = msg;
+                        if np.errors >= MAX_CONSECUTIVE_ERRORS {
+                            np.error_disabled = true;
+                            np.enabled = false;
+                            np.unload();
+                        }
+                    } else {
+                        np.errors = 0;
+                        np.last_error.clear();
+                    }
+                }
+            }
+        }
     }
 
     fn flush_run(

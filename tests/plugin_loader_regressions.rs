@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zalo_rust::chat::{ChatMessage, Thread};
-use zalo_rust::plugins::{PluginBus, PluginEvent};
+use zalo_rust::plugins::{PluginBus, PluginEvent, SendHookResult};
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
@@ -297,6 +297,156 @@ fn on_message(ev) {
     let logs = bus.recent_logs(100);
     assert!(logs.iter().any(|l| l.contains("gui-visible-log")));
     assert_eq!(bus.recent_logs(1).len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn on_send_pipeline_modifies_and_cancels_in_id_order() {
+    let dir = sandbox();
+    fs::write(
+        dir.join("a.rhai"),
+        r#"# @plugin name=a permissions=messages
+fn on_send(ev) {
+    if ev["text"] == "hi" {
+        return #{ action: "modify", text: "hi!" };
+    }
+    #{ action: "allow" }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b.rhai"),
+        r#"# @plugin name=b permissions=messages
+fn on_send(ev) {
+    if ev["text"] == "hi!" {
+        return #{ action: "modify", text: `${ev["text"]}?` };
+    }
+    if ev["text"].contains("block") {
+        return #{ action: "cancel", reason: "blocked" };
+    }
+    #{ action: "allow" }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("c_no_perm.rhai"),
+        r#"# @plugin name=c_no_perm permissions=calls
+fn on_send(ev) {
+    return #{ action: "cancel", reason: "should-be-skipped" };
+}
+"#,
+    )
+    .unwrap();
+
+    let bus = PluginBus::new(dir.clone(), String::new());
+    bus.load_all();
+
+    assert_eq!(
+        bus.run_on_send("t1", "hi", false),
+        SendHookResult::Allow("hi!?".to_string())
+    );
+    assert_eq!(
+        bus.run_on_send("t1", "please block this", false),
+        SendHookResult::Cancel("blocked".to_string())
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn on_send_skips_plugin_and_auto_sends() {
+    let dir = sandbox();
+    fs::write(
+        dir.join("auto.rhai"),
+        r#"# @plugin name=auto permissions=messages
+fn on_message(ev) {
+    send_text(ev["thread_id"], "auto-reply");
+    reply_text(ev["thread_id"], ev["msg_id"], "quoted-reply");
+    react_msg(ev["thread_id"], ev["msg_id"], "like");
+    suppress_notify();
+}
+fn on_send(ev) {
+    return #{ action: "cancel", reason: "user-only" };
+}
+"#,
+    )
+    .unwrap();
+
+    let bus = PluginBus::new(dir.clone(), String::new());
+    bus.load_all();
+
+    bus.emit(&PluginEvent::message(&thread(), &incoming_msg()));
+    let actions = bus.drain_actions();
+    assert_eq!(actions.len(), 4);
+    assert_eq!(actions[0].kind, "send");
+    assert_eq!(actions[0].text, "auto-reply");
+    assert_eq!(actions[1].kind, "reply");
+    assert_eq!(actions[1].reply_to_msg_id, "m1");
+    assert_eq!(actions[1].text, "quoted-reply");
+    assert_eq!(actions[2].kind, "react");
+    assert_eq!(actions[2].reply_to_msg_id, "m1");
+    assert_eq!(actions[2].reaction, "like");
+    assert_eq!(actions[3].kind, "suppress_notify");
+
+    assert_eq!(
+        bus.run_on_send("t1", "user msg", false),
+        SendHookResult::Cancel("user-only".to_string())
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn slash_command_first_wins_and_dispatches_action() {
+    let dir = sandbox();
+    fs::write(
+        dir.join("a.rhai"),
+        r#"# @plugin name=a permissions=messages
+fn on_load() {
+    register_command("/ping");
+}
+fn on_command(ev) {
+    send_text(ev["thread_id"], `pong:${ev["args"]}`);
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("b.rhai"),
+        r#"# @plugin name=b permissions=messages
+fn on_load() {
+    register_command("ping");
+}
+fn on_command(ev) {
+    send_text(ev["thread_id"], "wrong-owner");
+}
+"#,
+    )
+    .unwrap();
+
+    let bus = PluginBus::new(dir.clone(), String::new());
+    bus.load_all();
+
+    assert!(bus.has_command("ping"));
+    assert!(bus.has_command("/ping"));
+    assert!(!bus.has_command("unknown"));
+
+    let logs = bus.recent_logs(50);
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("[b]") && l.contains("warn:") && l.contains("already registered")),
+        "expected conflict warning in logs: {logs:?}"
+    );
+
+    bus.run_command("t1", "/ping", "hello", false);
+    let actions = bus.drain_actions();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].kind, "send");
+    assert_eq!(actions[0].thread_id, "t1");
+    assert_eq!(actions[0].text, "pong:hello");
 
     let _ = fs::remove_dir_all(&dir);
 }

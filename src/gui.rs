@@ -716,6 +716,7 @@ pub enum GuiEvent {
     ThreadsUpdated(Vec<Thread>),
     /// A batch received directly from a live message transport.
     LiveThreadsUpdated(Vec<Thread>),
+    SuppressPluginNotify,
     /// Hydrated historical messages loaded from SQLite/cloud; merged for display without firing live triggers.
     HistoryThreadsLoaded {
         threads: Vec<Thread>,
@@ -2061,6 +2062,7 @@ pub struct ZaloGuiApp {
     reaction_unread_counts: HashMap<String, usize>,
     /// Message IDs that have already triggered an unread bump/notification in this session (#146).
     notified_msg_ids: HashSet<String>,
+    suppress_plugin_notify: bool,
     /// `(uin, banner progress)`: persisted so replayed reactions do not re-banner.
     reaction_banner_mark: (String, crate::reactions::BannerMark),
     link_metadata_cache: HashMap<String, crate::chat::LinkMetadata>,
@@ -2538,6 +2540,7 @@ impl ZaloGuiApp {
             unread_counts: HashMap::new(),
             reaction_unread_counts: HashMap::new(),
             notified_msg_ids: HashSet::new(),
+            suppress_plugin_notify: false,
             reaction_banner_mark: (String::new(), Default::default()),
             link_metadata_cache: HashMap::new(),
             loading_link_previews: HashSet::new(),
@@ -3651,7 +3654,7 @@ impl ZaloGuiApp {
                                     .find(|t| t.id == o.thread_id)
                                     .map(|t| t.is_group)
                                     .unwrap_or(false);
-                                let _ = wtx.send(WorkerCmd::SendMessage {
+                                let _ = wtx.send(WorkerCmd::SendPluginMessage {
                                     to_id: o.thread_id.clone(),
                                     text: o.text.clone(),
                                     is_group,
@@ -4164,6 +4167,9 @@ impl ZaloGuiApp {
                     self.finish_windows_quit(ctx);
                     break;
                 }
+                GuiEvent::SuppressPluginNotify => {
+                    self.suppress_plugin_notify = true;
+                }
                 GuiEvent::ThreadsUpdated(updates)
                 | GuiEvent::LiveThreadsUpdated(updates)
                 | GuiEvent::HistoryThreadsLoaded {
@@ -4558,7 +4564,10 @@ impl ZaloGuiApp {
                                 self.show_toast(toast);
                             }
                         }
-                        let notify = new_incoming_alert && self.settings.enable_notifications;
+                        let suppress_plugin = std::mem::take(&mut self.suppress_plugin_notify);
+                        let notify = new_incoming_alert
+                            && self.settings.enable_notifications
+                            && !suppress_plugin;
                         if notify {
                             if self.settings.play_notification_sound {
                                 crate::media::play_notification_chime();
@@ -6431,7 +6440,7 @@ impl ZaloGuiApp {
                 } => {
                     for o in &outbox {
                         if let Some(wtx) = WORKER_TX.get() {
-                            let _ = wtx.send(WorkerCmd::SendMessage {
+                            let _ = wtx.send(WorkerCmd::SendPluginMessage {
                                 to_id: o.thread_id.clone(),
                                 text: o.text.clone(),
                                 is_group,
