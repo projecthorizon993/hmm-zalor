@@ -249,3 +249,54 @@ fn global_state_persists_enable_toggle_across_bus_restarts() {
     assert!(!bus2.snapshot()[0].enabled);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn snapshot_exposes_kind_permissions_and_logs_for_gui() {
+    let dir = sandbox();
+    fs::write(
+        dir.join("ui_demo.rhai"),
+        r#"# @plugin name=ui_demo version=1.4.0 permissions=messages,storage description="Demo plugin for GUI"
+fn on_message(ev) {
+    log("gui-visible-log");
+}
+"#,
+    )
+    .unwrap();
+    fs::write(dir.join("broken.rhai"), "let x = 1 / 0;\n").unwrap();
+
+    let bus = PluginBus::new(dir.clone(), String::new());
+    bus.load_all();
+    for _ in 0..3 {
+        bus.emit(&PluginEvent::message(&thread(), &incoming_msg()));
+    }
+
+    let snap = bus.snapshot();
+    let demo = snap
+        .iter()
+        .find(|p| p.name == "ui_demo")
+        .expect("ui_demo in snapshot");
+    assert_eq!(demo.kind, "rhai");
+    assert_eq!(demo.version, "1.4.0");
+    assert_eq!(demo.description, "Demo plugin for GUI");
+    assert_eq!(demo.permissions, vec!["messages", "storage"]);
+    assert!(demo.enabled);
+    assert!(!demo.error_disabled);
+    assert_eq!(demo.runs, 3);
+    assert_eq!(demo.errors, 0);
+    assert!(demo.last_error.is_empty());
+
+    let broken = snap
+        .iter()
+        .find(|p| p.name == "broken")
+        .expect("broken in snapshot");
+    assert!(!broken.enabled);
+    assert!(broken.error_disabled);
+    assert!(broken.errors >= 3);
+    assert!(!broken.last_error.is_empty());
+
+    let logs = bus.recent_logs(100);
+    assert!(logs.iter().any(|l| l.contains("gui-visible-log")));
+    assert_eq!(bus.recent_logs(1).len(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
