@@ -11,15 +11,19 @@
 //! Sandbox: no `import` / `eval`, ~100k operations and a 5 s wall-clock cap per
 //! run; a plugin that errors 3 runs in a row is disabled until its file changes.
 
+pub mod abi;
+mod native;
 pub mod state;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 
+use native::{NativeHostState, NativePlugin};
 use rhai::{Array, Dynamic, Engine, Map, Scope, AST};
 
 use crate::chat::{ChatMessage, Thread};
+pub use abi::{CtdozHostApi, CtdozPluginVTable, CTDOZ_PLUGIN_ABI_VERSION};
 pub use state::{GlobalPluginState, PluginPermission};
 
 const MAX_PLUGINS: usize = 32;
@@ -30,7 +34,7 @@ const MAX_ACTIONS_PER_RUN: usize = 5;
 const MAX_LOG_ENTRIES: usize = 200;
 const MAX_CONSECUTIVE_ERRORS: u32 = 3;
 /// Synthetic thread id used for plugin-scoped KV rows in SQLite.
-const PLUGIN_KV_THREAD: &str = "__plugins__";
+pub(crate) const PLUGIN_KV_THREAD: &str = "__plugins__";
 
 /// One app event delivered to every enabled plugin.
 #[derive(Debug, Clone, Default)]
@@ -78,6 +82,21 @@ impl PluginEvent {
         m.insert("ts".into(), Dynamic::from(self.ts));
         m.insert("outgoing".into(), Dynamic::from(self.outgoing));
         m
+    }
+
+    fn to_json_string(&self) -> String {
+        serde_json::json!({
+            "kind": self.kind,
+            "thread_id": self.thread_id,
+            "thread_name": self.thread_name,
+            "is_group": self.is_group,
+            "msg_id": self.msg_id,
+            "sender": self.sender,
+            "text": self.text,
+            "ts": self.ts,
+            "outgoing": self.outgoing,
+        })
+        .to_string()
     }
 }
 
@@ -292,7 +311,7 @@ fn parse_manifest(code: &str, fallback_name: &str) -> PluginManifest {
     }
 }
 
-fn push_log(logs: &Arc<Mutex<Vec<String>>>, plugin: &str, level: &str, msg: &str) {
+pub(crate) fn push_log(logs: &Arc<Mutex<Vec<String>>>, plugin: &str, level: &str, msg: &str) {
     if let Ok(mut l) = logs.lock() {
         let ts = crate::login::unix_now();
         l.push(format!("[{ts}] [{plugin}] {level}: {msg}"));
@@ -484,11 +503,13 @@ fn build_engine(
 /// dispatches events to every enabled plugin.
 pub struct PluginBus {
     dir: PathBuf,
-    db_path: Mutex<String>,
+    db_path: Arc<Mutex<String>>,
     state: Mutex<GlobalPluginState>,
     plugins: Mutex<Vec<LoadedPlugin>>,
-    actions: Mutex<Vec<PluginAction>>,
-    logs: Mutex<Vec<String>>,
+    native_plugins: Mutex<Vec<NativePlugin>>,
+    native_host: Arc<NativeHostState>,
+    actions: Arc<Mutex<Vec<PluginAction>>>,
+    logs: Arc<Mutex<Vec<String>>>,
 }
 
 impl PluginBus {
@@ -503,13 +524,23 @@ impl PluginBus {
 
     pub fn new(dir: PathBuf, db_path: String) -> Self {
         let state = GlobalPluginState::load(&Self::state_dir_for(&dir));
+        let db_path = Arc::new(Mutex::new(db_path));
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let native_host = Arc::new(NativeHostState {
+            db_path: db_path.clone(),
+            actions: actions.clone(),
+            logs: logs.clone(),
+        });
         Self {
             dir,
-            db_path: Mutex::new(db_path),
+            db_path,
             state: Mutex::new(state),
             plugins: Mutex::new(Vec::new()),
-            actions: Mutex::new(Vec::new()),
-            logs: Mutex::new(Vec::new()),
+            native_plugins: Mutex::new(Vec::new()),
+            native_host,
+            actions,
+            logs,
         }
     }
 
@@ -632,7 +663,7 @@ impl PluginBus {
         }
     }
 
-    /// Initial load of every `*.rhai` file in the plugins dir.
+    /// Initial load of every `*.rhai` file and native manifest in the plugins dir.
     pub fn load_all(&self) {
         let state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
         let files = self.scan_files();
@@ -662,6 +693,73 @@ impl PluginBus {
             }
         }
         self.run_on_load_hooks(on_load_targets);
+
+        let discovered = self.scan_native_manifests();
+        let mut native_on_load = Vec::new();
+        if let Ok(mut natives) = self.native_plugins.lock() {
+            natives.clear();
+            for mut np in discovered {
+                if natives.len() >= MAX_PLUGINS {
+                    break;
+                }
+                let should_enable =
+                    state.is_enabled(&np.name, false) && state.is_native_opted_in(&np.name);
+                if should_enable {
+                    match np.ensure_loaded(&self.native_host) {
+                        Ok(()) => {
+                            np.enabled = true;
+                            np.error_disabled = false;
+                            if let Some(rt) = np.runtime() {
+                                native_on_load.push((
+                                    np.manifest_path.clone(),
+                                    np.name.clone(),
+                                    rt,
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            np.enabled = false;
+                            np.error_disabled = true;
+                            np.errors += 1;
+                            np.last_error = e.clone();
+                            push_log(&self.logs, &np.name, "error", &e);
+                        }
+                    }
+                }
+                natives.push(np);
+            }
+        }
+        self.run_native_on_load(native_on_load);
+    }
+
+    fn scan_native_manifests(&self) -> Vec<NativePlugin> {
+        NativePlugin::discover(&self.dir)
+    }
+
+    fn run_native_on_load(&self, targets: Vec<(PathBuf, String, Arc<native::NativeRuntime>)>) {
+        for (manifest_path, name, rt) in targets {
+            let err = rt.call_on_load().err();
+            if let Some(ref msg) = err {
+                push_log(&self.logs, &name, "error", msg);
+            }
+            if let Ok(mut natives) = self.native_plugins.lock() {
+                if let Some(np) = natives
+                    .iter_mut()
+                    .find(|n| n.manifest_path == manifest_path)
+                {
+                    np.loaded_hook_ran = true;
+                    if let Some(msg) = err {
+                        np.errors += 1;
+                        np.last_error = msg;
+                        if np.errors >= MAX_CONSECUTIVE_ERRORS {
+                            np.error_disabled = true;
+                            np.enabled = false;
+                            np.unload();
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Reload global state and every `*.rhai` file from disk.
@@ -676,41 +774,98 @@ impl PluginBus {
     /// Persist an explicit enable/disable toggle for a loaded plugin.
     pub fn set_plugin_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
         let mut on_load_target = None;
+        let mut found_rhai = false;
         {
             let mut plugins = self
                 .plugins
                 .lock()
                 .map_err(|_| "plugins lock poisoned".to_string())?;
-            let Some(p) = plugins.iter_mut().find(|p| p.name == name) else {
-                return Err(format!("plugin not found: {name}"));
-            };
-            p.enabled = enabled;
-            if enabled {
-                p.error_disabled = false;
-                p.errors = 0;
-                p.last_error.clear();
-                if p.hooks.on_load && !p.loaded_hook_ran {
-                    on_load_target = Some(RunTarget {
-                        path: p.path.clone(),
-                        name: p.name.clone(),
-                        ast: p.ast.clone(),
-                        compile_error: p.compile_error.clone(),
-                        hooks: p.hooks.clone(),
-                    });
+            if let Some(p) = plugins.iter_mut().find(|p| p.name == name) {
+                found_rhai = true;
+                p.enabled = enabled;
+                if enabled {
+                    p.error_disabled = false;
+                    p.errors = 0;
+                    p.last_error.clear();
+                    if p.hooks.on_load && !p.loaded_hook_ran {
+                        on_load_target = Some(RunTarget {
+                            path: p.path.clone(),
+                            name: p.name.clone(),
+                            ast: p.ast.clone(),
+                            compile_error: p.compile_error.clone(),
+                            hooks: p.hooks.clone(),
+                        });
+                    }
                 }
             }
         }
+        if found_rhai {
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| "state lock poisoned".to_string())?;
+                state.set_enabled(name, enabled);
+                state.save(&self.state_dir())?;
+            }
+            if let Some(target) = on_load_target {
+                self.run_on_load_hooks(vec![target]);
+            }
+            return Ok(());
+        }
+
+        let mut native_on_load = Vec::new();
         {
-            let mut state = self
-                .state
+            let mut natives = self
+                .native_plugins
                 .lock()
-                .map_err(|_| "state lock poisoned".to_string())?;
-            state.set_enabled(name, enabled);
-            state.save(&self.state_dir())?;
+                .map_err(|_| "native plugins lock poisoned".to_string())?;
+            let Some(np) = natives.iter_mut().find(|p| p.name == name) else {
+                return Err(format!("plugin not found: {name}"));
+            };
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .map_err(|_| "state lock poisoned".to_string())?;
+                state.set_enabled(name, enabled);
+                if enabled {
+                    state.set_native_opted_in(name, true);
+                }
+                state.save(&self.state_dir())?;
+            }
+            if enabled {
+                match np.ensure_loaded(&self.native_host) {
+                    Ok(()) => {
+                        np.enabled = true;
+                        np.error_disabled = false;
+                        np.errors = 0;
+                        np.last_error.clear();
+                        if !np.loaded_hook_ran {
+                            if let Some(rt) = np.runtime() {
+                                native_on_load.push((
+                                    np.manifest_path.clone(),
+                                    np.name.clone(),
+                                    rt,
+                                ));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        np.enabled = false;
+                        np.error_disabled = true;
+                        np.errors += 1;
+                        np.last_error = e.clone();
+                        push_log(&self.logs, &np.name, "error", &e);
+                        return Err(e);
+                    }
+                }
+            } else {
+                np.enabled = false;
+                np.unload();
+            }
         }
-        if let Some(target) = on_load_target {
-            self.run_on_load_hooks(vec![target]);
-        }
+        self.run_native_on_load(native_on_load);
         Ok(())
     }
 
@@ -757,6 +912,54 @@ impl PluginBus {
             }
         }
         self.run_on_load_hooks(on_load_targets);
+
+        let discovered = self.scan_native_manifests();
+        let mut native_on_load = Vec::new();
+        if let Ok(mut natives) = self.native_plugins.lock() {
+            natives.retain(|n| {
+                discovered
+                    .iter()
+                    .any(|d| d.manifest_path == n.manifest_path)
+            });
+            for mut d in discovered {
+                let existing = natives.iter().find(|n| n.manifest_path == d.manifest_path);
+                if let Some(old) = existing {
+                    if old.mtime == d.mtime {
+                        continue;
+                    }
+                    d.runs = old.runs;
+                }
+                let should_enable =
+                    state.is_enabled(&d.name, false) && state.is_native_opted_in(&d.name);
+                if should_enable {
+                    match d.ensure_loaded(&self.native_host) {
+                        Ok(()) => {
+                            d.enabled = true;
+                            d.error_disabled = false;
+                            if let Some(rt) = d.runtime() {
+                                native_on_load.push((d.manifest_path.clone(), d.name.clone(), rt));
+                            }
+                        }
+                        Err(e) => {
+                            d.enabled = false;
+                            d.error_disabled = true;
+                            d.errors += 1;
+                            d.last_error = e.clone();
+                            push_log(&self.logs, &d.name, "error", &e);
+                        }
+                    }
+                }
+                if let Some(pos) = natives
+                    .iter()
+                    .position(|n| n.manifest_path == d.manifest_path)
+                {
+                    natives[pos] = d;
+                } else if natives.len() < MAX_PLUGINS {
+                    natives.push(d);
+                }
+            }
+        }
+        self.run_native_on_load(native_on_load);
     }
 
     /// Receiver entry point: run every enabled plugin against one event and
@@ -784,98 +987,156 @@ impl PluginBus {
                 .collect(),
             Err(_) => return Vec::new(),
         };
-        if targets.is_empty() {
-            return Vec::new();
-        }
-        targets.sort_by(|a, b| a.name.cmp(&b.name));
+        if !targets.is_empty() {
+            targets.sort_by(|a, b| a.name.cmp(&b.name));
 
-        let db_path = self.db_path.lock().map(|d| d.clone()).unwrap_or_default();
-        let mut results = Vec::new();
-        let mut outcomes = Vec::with_capacity(targets.len());
+            let db_path = self.db_path.lock().map(|d| d.clone()).unwrap_or_default();
+            let mut outcomes = Vec::with_capacity(targets.len());
 
-        for target in targets {
-            let actions: Arc<Mutex<Vec<PluginAction>>> = Arc::new(Mutex::new(Vec::new()));
-            let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-            let db = Arc::new(Mutex::new(db_path.clone()));
+            for target in targets {
+                let actions: Arc<Mutex<Vec<PluginAction>>> = Arc::new(Mutex::new(Vec::new()));
+                let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+                let db = Arc::new(Mutex::new(db_path.clone()));
 
-            let Some(ast) = target.ast else {
-                let err = target
-                    .compile_error
-                    .unwrap_or_else(|| "compile: unknown error".to_string());
-                push_log(&logs, &target.name, "error", &err);
-                Self::flush_run(&logs, &actions, &self.logs, &self.actions);
-                outcomes.push(RunOutcome {
-                    path: target.path,
-                    ran: true,
-                    ok: false,
-                    error: Some(err),
-                });
-                continue;
-            };
-
-            let handler = target.hooks.handler_for_event(&ev.kind);
-            let use_legacy = handler.is_none() && !target.hooks.has_any() && ev.kind == "message";
-            if handler.is_none() && !use_legacy {
-                continue;
-            }
-
-            let engine = build_engine(&target.name, db, actions.clone(), logs.clone());
-            let mut scope = Scope::new();
-            scope.push("ev", Dynamic::from(ev_map.clone()));
-            scope.push("plugin_name", target.name.clone());
-
-            let res = if let Some(fn_name) = handler {
-                engine.call_fn::<Dynamic>(
-                    &mut scope,
-                    &ast,
-                    fn_name,
-                    (Dynamic::from(ev_map.clone()),),
-                )
-            } else {
-                engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast)
-            };
-
-            match res {
-                Ok(val) => {
-                    if !val.is_unit() {
-                        results.push((target.name.clone(), dynamic_to_json(val)));
-                    }
-                    outcomes.push(RunOutcome {
-                        path: target.path,
-                        ran: true,
-                        ok: true,
-                        error: None,
-                    });
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    push_log(&logs, &target.name, "error", &msg);
+                let Some(ast) = target.ast else {
+                    let err = target
+                        .compile_error
+                        .unwrap_or_else(|| "compile: unknown error".to_string());
+                    push_log(&logs, &target.name, "error", &err);
+                    Self::flush_run(&logs, &actions, &self.logs, &self.actions);
                     outcomes.push(RunOutcome {
                         path: target.path,
                         ran: true,
                         ok: false,
-                        error: Some(msg),
+                        error: Some(err),
                     });
-                }
-            }
-            Self::flush_run(&logs, &actions, &self.logs, &self.actions);
-        }
+                    continue;
+                };
 
-        if let Ok(mut plugins) = self.plugins.lock() {
-            for outcome in outcomes {
-                if !outcome.ran {
+                let handler = target.hooks.handler_for_event(&ev.kind);
+                let use_legacy =
+                    handler.is_none() && !target.hooks.has_any() && ev.kind == "message";
+                if handler.is_none() && !use_legacy {
                     continue;
                 }
-                if let Some(p) = plugins.iter_mut().find(|p| p.path == outcome.path) {
-                    p.runs += 1;
-                    if outcome.ok {
-                        p.errors = 0;
-                        p.last_error.clear();
-                    } else {
-                        p.errors += 1;
-                        p.last_error = outcome.error.unwrap_or_default();
-                        if p.errors >= MAX_CONSECUTIVE_ERRORS {
-                            p.error_disabled = true;
+
+                let engine = build_engine(&target.name, db, actions.clone(), logs.clone());
+                let mut scope = Scope::new();
+                scope.push("ev", Dynamic::from(ev_map.clone()));
+                scope.push("plugin_name", target.name.clone());
+
+                let res = if let Some(fn_name) = handler {
+                    engine.call_fn::<Dynamic>(
+                        &mut scope,
+                        &ast,
+                        fn_name,
+                        (Dynamic::from(ev_map.clone()),),
+                    )
+                } else {
+                    engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast)
+                };
+
+                match res {
+                    Ok(val) => {
+                        if !val.is_unit() {
+                            results.push((target.name.clone(), dynamic_to_json(val)));
+                        }
+                        outcomes.push(RunOutcome {
+                            path: target.path,
+                            ran: true,
+                            ok: true,
+                            error: None,
+                        });
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        push_log(&logs, &target.name, "error", &msg);
+                        outcomes.push(RunOutcome {
+                            path: target.path,
+                            ran: true,
+                            ok: false,
+                            error: Some(msg),
+                        });
+                    }
+                }
+                Self::flush_run(&logs, &actions, &self.logs, &self.actions);
+            }
+
+            if let Ok(mut plugins) = self.plugins.lock() {
+                for outcome in outcomes {
+                    if !outcome.ran {
+                        continue;
+                    }
+                    if let Some(p) = plugins.iter_mut().find(|p| p.path == outcome.path) {
+                        p.runs += 1;
+                        if outcome.ok {
+                            p.errors = 0;
+                            p.last_error.clear();
+                        } else {
+                            p.errors += 1;
+                            p.last_error = outcome.error.unwrap_or_default();
+                            if p.errors >= MAX_CONSECUTIVE_ERRORS {
+                                p.error_disabled = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut native_targets: Vec<(String, PathBuf, Arc<native::NativeRuntime>)> =
+            match self.native_plugins.lock() {
+                Ok(ns) => ns
+                    .iter()
+                    .filter(|n| n.enabled && !n.error_disabled)
+                    .filter_map(|n| {
+                        n.runtime()
+                            .map(|rt| (n.name.clone(), n.manifest_path.clone(), rt))
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+        if !native_targets.is_empty() {
+            native_targets.sort_by(|a, b| a.0.cmp(&b.0));
+            let ev_json = ev.to_json_string();
+            let mut native_outcomes = Vec::with_capacity(native_targets.len());
+            for (name, manifest_path, rt) in native_targets {
+                match rt.call_event(&ev_json) {
+                    Ok(raw) => {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                                if !val.is_null() {
+                                    results.push((name.clone(), val));
+                                }
+                            }
+                        }
+                        native_outcomes.push((manifest_path, true, None));
+                    }
+                    Err(e) => {
+                        push_log(&self.logs, &name, "error", &e);
+                        native_outcomes.push((manifest_path, false, Some(e)));
+                    }
+                }
+            }
+            if let Ok(mut natives) = self.native_plugins.lock() {
+                for (manifest_path, ok, err) in native_outcomes {
+                    if let Some(np) = natives
+                        .iter_mut()
+                        .find(|n| n.manifest_path == manifest_path)
+                    {
+                        np.runs += 1;
+                        if ok {
+                            np.errors = 0;
+                            np.last_error.clear();
+                        } else {
+                            np.errors += 1;
+                            np.last_error = err.unwrap_or_default();
+                            if np.errors >= MAX_CONSECUTIVE_ERRORS {
+                                np.error_disabled = true;
+                                np.enabled = false;
+                                np.unload();
+                            }
                         }
                     }
                 }
@@ -913,10 +1174,10 @@ impl PluginBus {
 
     /// Status of every loaded plugin.
     pub fn snapshot(&self) -> Vec<PluginInfo> {
-        match self.plugins.lock() {
-            Ok(ps) => ps
-                .iter()
-                .map(|p| PluginInfo {
+        let mut out = Vec::new();
+        if let Ok(ps) = self.plugins.lock() {
+            out.extend(ps.iter().map(|p| {
+                PluginInfo {
                     name: p.name.clone(),
                     kind: "rhai".to_string(),
                     version: p.version.clone(),
@@ -932,10 +1193,31 @@ impl PluginBus {
                     runs: p.runs,
                     errors: p.errors,
                     last_error: p.last_error.clone(),
-                })
-                .collect(),
-            Err(_) => Vec::new(),
+                }
+            }));
         }
+        if let Ok(ns) = self.native_plugins.lock() {
+            out.extend(ns.iter().map(|n| {
+                PluginInfo {
+                    name: n.name.clone(),
+                    kind: "native".to_string(),
+                    version: n.version.clone(),
+                    description: n.description.clone(),
+                    permissions: n
+                        .permissions
+                        .iter()
+                        .map(|perm| perm.as_str().to_string())
+                        .collect(),
+                    file: n.lib_path.display().to_string(),
+                    enabled: n.enabled && !n.error_disabled,
+                    error_disabled: n.error_disabled,
+                    runs: n.runs,
+                    errors: n.errors,
+                    last_error: n.last_error.clone(),
+                }
+            }));
+        }
+        out
     }
 
     /// Newest-first plugin log lines.

@@ -1,0 +1,9 @@
+{
+  "id": "native-hello",
+  "name": "Native Hello",
+  "version": "0.1.0",
+  "entry": "native_hello",
+  "abi_version": 1,
+  "description": "Example C-ABI v1 native plugin that logs, persists KV, and replies to incoming messages.",
+  "permissions": ["messages"]
+}
