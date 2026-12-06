@@ -274,6 +274,187 @@ pub struct PluginUiSnapshot {
     pub theme_override: Option<PluginThemeOverride>,
 }
 
+/// One sticker item contributed by a `stickers`-permitted plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PluginStickerItem {
+    pub id: String,
+    pub sticker_id: Option<u64>,
+    pub cate_id: Option<u64>,
+    pub sticker_type: u32,
+    pub thumb_url: String,
+    pub media_url: String,
+    pub label: String,
+}
+
+/// Sticker pack contributed by a `stickers`-permitted plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct PluginStickerPack {
+    pub plugin_name: String,
+    pub id: String,
+    pub name: String,
+    pub cate_id: Option<u64>,
+    pub sticker_type: u32,
+    pub thumbnail_template: String,
+    pub items: Vec<PluginStickerItem>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PluginStickerRegistry {
+    packs: Vec<PluginStickerPack>,
+}
+
+fn render_sticker_template(template: &str, cate_id: u64, sticker_id: u64) -> String {
+    template
+        .replace("{cate_id}", &cate_id.to_string())
+        .replace("{sticker_id}", &sticker_id.to_string())
+}
+
+fn parse_sticker_pack_json(plugin_name: &str, val: &serde_json::Value) -> Option<PluginStickerPack> {
+    let raw_id = val.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let raw_name = val.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let id = if !raw_id.is_empty() {
+        raw_id.to_string()
+    } else if !raw_name.is_empty() {
+        raw_name.to_string()
+    } else {
+        return None;
+    };
+    let name = if !raw_name.is_empty() {
+        raw_name.to_string()
+    } else {
+        id.clone()
+    };
+    let cate_id = val.get("cate_id").and_then(|v| v.as_u64());
+    let sticker_type = val
+        .get("sticker_type")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(7) as u32;
+    let thumbnail_template = val
+        .get("thumbnail_template")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let mut items = Vec::new();
+    if let Some(arr) = val.get("items").and_then(|v| v.as_array()) {
+        for (idx, item) in arr.iter().enumerate() {
+            let sid = item.get("sticker_id").and_then(|v| v.as_u64());
+            let item_cate = item.get("cate_id").and_then(|v| v.as_u64()).or(cate_id);
+            let item_type = item
+                .get("sticker_type")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32)
+                .unwrap_or(sticker_type);
+            let raw_item_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let item_id = if !raw_item_id.is_empty() {
+                raw_item_id.to_string()
+            } else if let Some(s) = sid {
+                s.to_string()
+            } else {
+                format!("item_{idx}")
+            };
+            let thumb_url = item
+                .get("thumb_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let media_url = item
+                .get("media_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let raw_label = item
+                .get("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let label = if !raw_label.is_empty() {
+                raw_label.to_string()
+            } else if let Some(s) = sid {
+                format!("#{s}")
+            } else {
+                item_id.clone()
+            };
+            items.push(PluginStickerItem {
+                id: item_id,
+                sticker_id: sid,
+                cate_id: item_cate,
+                sticker_type: item_type,
+                thumb_url,
+                media_url,
+                label,
+            });
+        }
+    }
+
+    Some(PluginStickerPack {
+        plugin_name: plugin_name.to_string(),
+        id,
+        name,
+        cate_id,
+        sticker_type,
+        thumbnail_template,
+        items,
+    })
+}
+
+impl PluginStickerRegistry {
+    fn clear(&mut self) {
+        self.packs.clear();
+    }
+
+    fn remove_plugin(&mut self, plugin_name: &str) {
+        self.packs.retain(|p| p.plugin_name != plugin_name);
+    }
+
+    pub(crate) fn register_pack(&mut self, plugin_name: &str, val: &serde_json::Value) -> bool {
+        let Some(pack) = parse_sticker_pack_json(plugin_name, val) else {
+            return false;
+        };
+        self.packs
+            .retain(|p| !(p.plugin_name == plugin_name && p.id == pack.id));
+        self.packs.push(pack);
+        true
+    }
+
+    fn packs(&self) -> Vec<PluginStickerPack> {
+        self.packs.clone()
+    }
+
+    fn resolve_sticker_url(&self, cate_id: u64, sticker_id: u64) -> Option<String> {
+        for pack in &self.packs {
+            for item in &pack.items {
+                let item_cate = item.cate_id.or(pack.cate_id);
+                if item.sticker_id == Some(sticker_id) && item_cate == Some(cate_id) {
+                    if !item.thumb_url.trim().is_empty() {
+                        return Some(item.thumb_url.trim().to_string());
+                    }
+                    if !pack.thumbnail_template.trim().is_empty() {
+                        return Some(render_sticker_template(
+                            pack.thumbnail_template.trim(),
+                            cate_id,
+                            sticker_id,
+                        ));
+                    }
+                }
+            }
+            if pack.cate_id == Some(cate_id) && !pack.thumbnail_template.trim().is_empty() {
+                return Some(render_sticker_template(
+                    pack.thumbnail_template.trim(),
+                    cate_id,
+                    sticker_id,
+                ));
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct PluginUiManifest {
     badges: Vec<PluginBadge>,
@@ -687,6 +868,7 @@ struct RunTarget {
     compile_error: Option<String>,
     hooks: LifecycleHooks,
     has_ui_perm: bool,
+    has_stickers_perm: bool,
 }
 
 struct RunOutcome {
@@ -868,7 +1050,9 @@ fn build_engine(
     logs: Arc<Mutex<Vec<String>>>,
     commands_out: Option<Arc<Mutex<Vec<String>>>>,
     ui_registry: Arc<Mutex<PluginUiRegistry>>,
+    sticker_registry: Arc<Mutex<PluginStickerRegistry>>,
     has_ui_perm: bool,
+    has_stickers_perm: bool,
 ) -> Engine {
     let mut engine = build_compile_engine();
     engine.set_max_operations(MAX_OPERATIONS);
@@ -1192,6 +1376,28 @@ fn build_engine(
         });
     }
     {
+        let stk_reg = sticker_registry;
+        let pname = plugin_name.to_string();
+        engine.register_fn("register_sticker_pack", move |spec: Dynamic| -> bool {
+            if !has_stickers_perm {
+                return false;
+            }
+            let val = if spec.is_string() {
+                let raw = spec.into_string().unwrap_or_default();
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    return false;
+                };
+                v
+            } else {
+                dynamic_to_json(spec)
+            };
+            if let Ok(mut reg) = stk_reg.lock() {
+                return reg.register_pack(&pname, &val);
+            }
+            false
+        });
+    }
+    {
         let actions = actions.clone();
         engine.register_fn("show_toast", move |text: &str| -> bool {
             if !has_ui_perm {
@@ -1231,6 +1437,7 @@ pub struct PluginBus {
     logs: Arc<Mutex<Vec<String>>>,
     commands: Mutex<HashMap<String, String>>,
     ui_registry: Arc<Mutex<PluginUiRegistry>>,
+    sticker_registry: Arc<Mutex<PluginStickerRegistry>>,
 }
 
 impl PluginBus {
@@ -1248,10 +1455,14 @@ impl PluginBus {
         let db_path = Arc::new(Mutex::new(db_path));
         let actions = Arc::new(Mutex::new(Vec::new()));
         let logs = Arc::new(Mutex::new(Vec::new()));
+        let sticker_registry = Arc::new(Mutex::new(PluginStickerRegistry::default()));
+        let sticker_permitted_natives = Arc::new(Mutex::new(std::collections::HashSet::new()));
         let native_host = Arc::new(NativeHostState {
             db_path: db_path.clone(),
             actions: actions.clone(),
             logs: logs.clone(),
+            sticker_registry: sticker_registry.clone(),
+            sticker_permitted_natives: sticker_permitted_natives.clone(),
         });
         Self {
             dir,
@@ -1264,6 +1475,7 @@ impl PluginBus {
             logs,
             commands: Mutex::new(HashMap::new()),
             ui_registry: Arc::new(Mutex::new(PluginUiRegistry::default())),
+            sticker_registry,
         }
     }
 
@@ -1378,7 +1590,9 @@ impl PluginBus {
                 logs.clone(),
                 Some(cmds_out.clone()),
                 self.ui_registry.clone(),
+                self.sticker_registry.clone(),
                 target.has_ui_perm,
+                target.has_stickers_perm,
             );
             let mut scope = Scope::new();
             scope.push("plugin_name", target.name.clone());
@@ -1473,6 +1687,12 @@ impl PluginBus {
         if let Ok(mut reg) = self.ui_registry.lock() {
             reg.clear();
         }
+        if let Ok(mut reg) = self.sticker_registry.lock() {
+            reg.clear();
+        }
+        if let Ok(mut perms) = self.native_host.sticker_permitted_natives.lock() {
+            perms.clear();
+        }
         let state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
         let files = self.scan_files();
         let mut on_load_targets = Vec::new();
@@ -1495,6 +1715,7 @@ impl PluginBus {
                             compile_error: p.compile_error.clone(),
                             hooks: p.hooks.clone(),
                             has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
+                            has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
                         });
                     }
                     plugins.push(p);
@@ -1519,6 +1740,13 @@ impl PluginBus {
                         Ok(()) => {
                             np.enabled = true;
                             np.error_disabled = false;
+                            if np.permissions.contains(&PluginPermission::Stickers) {
+                                if let Ok(mut perms) =
+                                    self.native_host.sticker_permitted_natives.lock()
+                                {
+                                    perms.insert(np.name.clone());
+                                }
+                            }
                             if let Some(rt) = np.runtime() {
                                 if np.permissions.contains(&PluginPermission::Ui) {
                                     native_ui_targets.push((np.name.clone(), rt.clone()));
@@ -1640,6 +1868,7 @@ impl PluginBus {
                             compile_error: p.compile_error.clone(),
                             hooks: p.hooks.clone(),
                             has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
+                            has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
                         });
                     }
                 } else {
@@ -1658,6 +1887,9 @@ impl PluginBus {
             }
             if !enabled {
                 if let Ok(mut reg) = self.ui_registry.lock() {
+                    reg.remove_plugin(name);
+                }
+                if let Ok(mut reg) = self.sticker_registry.lock() {
                     reg.remove_plugin(name);
                 }
             }
@@ -1696,6 +1928,13 @@ impl PluginBus {
                         np.error_disabled = false;
                         np.errors = 0;
                         np.last_error.clear();
+                        if np.permissions.contains(&PluginPermission::Stickers) {
+                            if let Ok(mut perms) =
+                                self.native_host.sticker_permitted_natives.lock()
+                            {
+                                perms.insert(np.name.clone());
+                            }
+                        }
                         if let Some(rt) = np.runtime() {
                             if np.permissions.contains(&PluginPermission::Ui) {
                                 native_ui_targets.push((np.name.clone(), rt.clone()));
@@ -1722,7 +1961,13 @@ impl PluginBus {
                 np.enabled = false;
                 np.loaded_hook_ran = false;
                 np.unload();
+                if let Ok(mut perms) = self.native_host.sticker_permitted_natives.lock() {
+                    perms.remove(name);
+                }
                 if let Ok(mut reg) = self.ui_registry.lock() {
+                    reg.remove_plugin(name);
+                }
+                if let Ok(mut reg) = self.sticker_registry.lock() {
                     reg.remove_plugin(name);
                 }
             }
@@ -1782,6 +2027,7 @@ impl PluginBus {
                             compile_error: p.compile_error.clone(),
                             hooks: p.hooks.clone(),
                             has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
+                            has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
                         });
                     }
                     if let Some(pos) = plugins.iter().position(|q| q.path == *path) {
@@ -1794,6 +2040,11 @@ impl PluginBus {
         }
         if !removed_or_changed_names.is_empty() {
             if let Ok(mut reg) = self.ui_registry.lock() {
+                for name in &removed_or_changed_names {
+                    reg.remove_plugin(name);
+                }
+            }
+            if let Ok(mut reg) = self.sticker_registry.lock() {
                 for name in &removed_or_changed_names {
                     reg.remove_plugin(name);
                 }
@@ -1836,6 +2087,13 @@ impl PluginBus {
                         Ok(()) => {
                             d.enabled = true;
                             d.error_disabled = false;
+                            if d.permissions.contains(&PluginPermission::Stickers) {
+                                if let Ok(mut perms) =
+                                    self.native_host.sticker_permitted_natives.lock()
+                                {
+                                    perms.insert(d.name.clone());
+                                }
+                            }
                             if let Some(rt) = d.runtime() {
                                 if d.permissions.contains(&PluginPermission::Ui) {
                                     native_ui_targets.push((d.name.clone(), rt.clone()));
@@ -1863,7 +2121,17 @@ impl PluginBus {
             }
         }
         if !native_removed_or_changed.is_empty() {
+            if let Ok(mut perms) = self.native_host.sticker_permitted_natives.lock() {
+                for name in &native_removed_or_changed {
+                    perms.remove(name);
+                }
+            }
             if let Ok(mut reg) = self.ui_registry.lock() {
+                for name in &native_removed_or_changed {
+                    reg.remove_plugin(name);
+                }
+            }
+            if let Ok(mut reg) = self.sticker_registry.lock() {
                 for name in &native_removed_or_changed {
                     reg.remove_plugin(name);
                 }
@@ -1919,6 +2187,7 @@ impl PluginBus {
                     compile_error: p.compile_error.clone(),
                     hooks: p.hooks.clone(),
                     has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
+                    has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
                 })
                 .collect(),
             Err(_) => return Vec::new(),
@@ -1963,7 +2232,9 @@ impl PluginBus {
                     logs.clone(),
                     None,
                     self.ui_registry.clone(),
+                    self.sticker_registry.clone(),
                     target.has_ui_perm,
+                    target.has_stickers_perm,
                 );
                 let mut scope = Scope::new();
                 scope.push("ev", Dynamic::from(ev_map.clone()));
@@ -2148,6 +2419,7 @@ impl PluginBus {
                         compile_error: p.compile_error.clone(),
                         hooks: p.hooks.clone(),
                         has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
+                        has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
                     }));
                 }
             }
@@ -2214,7 +2486,9 @@ impl PluginBus {
                         logs.clone(),
                         None,
                         self.ui_registry.clone(),
+                        self.sticker_registry.clone(),
                         t.has_ui_perm,
+                        t.has_stickers_perm,
                     );
                     let ev_map = ev.to_map();
                     let mut scope = Scope::new();
@@ -2401,6 +2675,7 @@ impl PluginBus {
                     compile_error: p.compile_error.clone(),
                     hooks: p.hooks.clone(),
                     has_ui_perm: p.permissions.contains(&PluginPermission::Ui),
+                    has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
                 })
         });
         if let Some(target) = rhai_target {
@@ -2416,7 +2691,9 @@ impl PluginBus {
                     logs.clone(),
                     None,
                     self.ui_registry.clone(),
+                    self.sticker_registry.clone(),
                     target.has_ui_perm,
+                    target.has_stickers_perm,
                 );
                 let ev_map = ev.to_map();
                 let mut scope = Scope::new();
@@ -2501,6 +2778,22 @@ impl PluginBus {
             .unwrap_or_default()
     }
 
+    /// All sticker packs contributed by enabled `stickers`-permitted plugins.
+    pub fn sticker_packs(&self) -> Vec<PluginStickerPack> {
+        self.sticker_registry
+            .lock()
+            .map(|r| r.packs())
+            .unwrap_or_default()
+    }
+
+    /// Resolve a custom sticker thumbnail URL from enabled `stickers`-permitted plugins.
+    pub fn resolve_sticker_url(&self, cate_id: u64, sticker_id: u64) -> Option<String> {
+        self.sticker_registry
+            .lock()
+            .ok()
+            .and_then(|r| r.resolve_sticker_url(cate_id, sticker_id))
+    }
+
     /// Optional active theme override from an enabled `ui`-permitted plugin.
     pub fn theme_override(&self) -> Option<PluginThemeOverride> {
         self.ui_registry
@@ -2579,6 +2872,7 @@ impl PluginBus {
                     compile_error: p.compile_error.clone(),
                     hooks: p.hooks.clone(),
                     has_ui_perm: true,
+                    has_stickers_perm: p.permissions.contains(&PluginPermission::Stickers),
                 })
         });
         if let Some(target) = rhai_target {
@@ -2594,7 +2888,9 @@ impl PluginBus {
                     logs.clone(),
                     None,
                     self.ui_registry.clone(),
+                    self.sticker_registry.clone(),
                     target.has_ui_perm,
+                    target.has_stickers_perm,
                 );
                 let ev_map = ev.to_map();
                 let mut scope = Scope::new();

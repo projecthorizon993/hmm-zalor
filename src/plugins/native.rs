@@ -15,7 +15,8 @@ use crate::plugins::abi::{
     CTDOZ_ABI_OK, CTDOZ_PLUGIN_ABI_VERSION, CTDOZ_PLUGIN_INIT_SYMBOL,
 };
 use crate::plugins::{
-    normalize_command, push_log, PluginAction, PluginPermission, PLUGIN_KV_THREAD,
+    normalize_command, push_log, PluginAction, PluginPermission, PluginStickerRegistry,
+    PLUGIN_KV_THREAD,
 };
 
 const MAX_NATIVE_OUTBOX: usize = 256;
@@ -52,6 +53,8 @@ pub(crate) struct NativeHostState {
     pub db_path: Arc<Mutex<String>>,
     pub actions: Arc<Mutex<Vec<PluginAction>>>,
     pub logs: Arc<Mutex<Vec<String>>>,
+    pub sticker_registry: Arc<Mutex<PluginStickerRegistry>>,
+    pub sticker_permitted_natives: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -652,8 +655,8 @@ unsafe extern "C" fn host_kv_set(
 
 unsafe extern "C" fn host_dispatch_action(
     host_ctx: *const c_void,
-    _plugin_id_ptr: *const u8,
-    _plugin_id_len: usize,
+    plugin_id_ptr: *const u8,
+    plugin_id_len: usize,
     json_ptr: *const u8,
     json_len: usize,
 ) -> i32 {
@@ -667,6 +670,34 @@ unsafe extern "C" fn host_dispatch_action(
         return CTDOZ_ABI_ERR_INVALID;
     };
     let kind = val.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    if kind == "sticker_pack" {
+        let Some(plugin_id) = str_from_raw(plugin_id_ptr, plugin_id_len) else {
+            return CTDOZ_ABI_ERR_INVALID;
+        };
+        let plugin_id = plugin_id.trim();
+        if plugin_id.is_empty() {
+            return CTDOZ_ABI_ERR_INVALID;
+        }
+        let allowed = state
+            .sticker_permitted_natives
+            .lock()
+            .map(|perms| perms.contains(plugin_id))
+            .unwrap_or(false);
+        if !allowed {
+            return CTDOZ_ABI_ERR_PERMISSION;
+        }
+        let pack_val = val.get("pack").unwrap_or(&val);
+        return match state.sticker_registry.lock() {
+            Ok(mut reg) => {
+                if reg.register_pack(plugin_id, pack_val) {
+                    CTDOZ_ABI_OK
+                } else {
+                    CTDOZ_ABI_ERR_INVALID
+                }
+            }
+            Err(_) => CTDOZ_ABI_ERR_INTERNAL,
+        };
+    }
     let thread_id = val
         .get("thread_id")
         .and_then(|v| v.as_str())

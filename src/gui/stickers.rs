@@ -9,8 +9,24 @@ pub(super) enum StickerTab {
     Popular,
     Onion,
     Pack(u64),
+    PluginPack(u64),
     Search,
     Store,
+}
+
+fn plugin_pack_tab_id(plugin_name: &str, pack_id: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in plugin_name.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x100000001b3);
+    for b in pack_id.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -984,6 +1000,9 @@ impl ZaloGuiApp {
                 ui.add_space(3.0);
 
                 // 1b. Pinned / Featured Pack Strip (10+ packs + any pack opened from the Store)
+                let plugin_packs = crate::plugins::bus()
+                    .map(|b| b.sticker_packs())
+                    .unwrap_or_default();
                 egui::ScrollArea::horizontal()
                     .id_salt("sticker_pack_tabs_scroll")
                     .show(ui, |ui| {
@@ -1030,6 +1049,40 @@ impl ZaloGuiApp {
                                             });
                                         }
                                     }
+                                }
+                            }
+
+                            for pack in &plugin_packs {
+                                let tab_id = plugin_pack_tab_id(&pack.plugin_name, &pack.id);
+                                let tab = StickerTab::PluginPack(tab_id);
+                                let active = self.sticker_tab == tab;
+                                let btn = egui::Button::new(
+                                    RichText::new(&pack.name)
+                                        .size(11.8)
+                                        .color(if active {
+                                            pal.primary_fg
+                                        } else {
+                                            pal.text_secondary
+                                        })
+                                        .strong(),
+                                )
+                                .fill(if active {
+                                    pal.primary
+                                } else {
+                                    pal.bg_elevated
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if active { pal.primary } else { pal.border },
+                                ))
+                                .rounding(Rounding::same(6.0));
+                                if ui
+                                    .add(btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(format!("Plugin: {}", pack.plugin_name))
+                                    .clicked()
+                                {
+                                    self.sticker_tab = tab;
                                 }
                             }
                         });
@@ -1385,7 +1438,146 @@ impl ZaloGuiApp {
                             });
                         }
                     }
+                    StickerTab::PluginPack(tab_id) => {
+                        if let Some(pack) = plugin_packs
+                            .iter()
+                            .find(|p| plugin_pack_tab_id(&p.plugin_name, &p.id) == tab_id)
+                        {
+                            self.render_plugin_sticker_items_grid(
+                                ui, pack, thread_id, is_group, pal,
+                            );
+                        } else {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(28.0);
+                                ui.label(
+                                    RichText::new("Bộ nhãn dán plugin không còn khả dụng.")
+                                        .size(12.5)
+                                        .color(pal.text_muted),
+                                );
+                            });
+                        }
+                    }
                 }
+            });
+    }
+
+    pub(super) fn render_plugin_sticker_items_grid(
+        &mut self,
+        ui: &mut egui::Ui,
+        pack: &crate::plugins::PluginStickerPack,
+        thread_id: &str,
+        is_group: bool,
+        pal: &ThemePalette,
+    ) {
+        egui::ScrollArea::vertical()
+            .id_salt(("sticker_items_grid", self.sticker_tab_salt()))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for item in &pack.items {
+                        let cid_opt = item.cate_id.or(pack.cate_id);
+                        let key = if let (Some(sid), Some(cid)) = (item.sticker_id, cid_opt) {
+                            format!("stk_{cid}_{sid}")
+                        } else {
+                            format!("pstk_{}_{}_{}", pack.plugin_name, pack.id, item.id)
+                        };
+                        let url = if !item.thumb_url.is_empty() {
+                            item.thumb_url.clone()
+                        } else if let (Some(sid), Some(cid)) = (item.sticker_id, cid_opt) {
+                            if !pack.thumbnail_template.is_empty() {
+                                pack.thumbnail_template
+                                    .replace("{cate_id}", &cid.to_string())
+                                    .replace("{sticker_id}", &sid.to_string())
+                            } else if cid == 0 && (1..=30).contains(&sid) {
+                                format!(
+                                    "https://stc-chat.zdn.vn/images/stickers/default/thumb/{sid}.png"
+                                )
+                            } else {
+                                format!(
+                                    "https://api.zaloapp.com/api/emoticon/sticker/webpc?eid={sid}&size=130"
+                                )
+                            }
+                        } else {
+                            item.media_url.clone()
+                        };
+
+                        if !url.is_empty() {
+                            self.request_sticker_image(key.clone(), url);
+                        }
+
+                        let (cell_rect, cell_resp) =
+                            ui.allocate_exact_size(Vec2::new(68.0, 68.0), Sense::click());
+                        if cell_resp.hovered() {
+                            ui.painter().rect_filled(
+                                cell_rect,
+                                Rounding::same(8.0),
+                                pal.bg_hover,
+                            );
+                            ui.painter().rect_stroke(
+                                cell_rect,
+                                Rounding::same(8.0),
+                                Stroke::new(1.0_f32, pal.primary),
+                            );
+                        }
+
+                        if let Some(tex) = self.sticker_textures.get(&key) {
+                            let img_rect = cell_rect.shrink(4.0);
+                            ui.painter().image(
+                                tex.id(),
+                                img_rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            ui.painter().text(
+                                cell_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                truncate_chars(&item.label, 10),
+                                FontId::proportional(10.5),
+                                pal.text_secondary,
+                            );
+                        }
+
+                        if cell_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(format!("Gửi nhãn dán: {}", item.label))
+                            .clicked()
+                        {
+                            self.sticker_picker_open = false;
+                            if let Some(tx) = WORKER_TX.get() {
+                                if let Some(sid) = item.sticker_id {
+                                    let cid = cid_opt.unwrap_or(0);
+                                    let stype = if item.sticker_type != 0 {
+                                        item.sticker_type
+                                    } else {
+                                        pack.sticker_type
+                                    };
+                                    let _ = tx.send(WorkerCmd::SendSticker {
+                                        to_id: thread_id.to_string(),
+                                        sticker_id: sid,
+                                        cate_id: cid,
+                                        sticker_type: stype,
+                                        is_group,
+                                    });
+                                } else {
+                                    let media_url = if !item.media_url.is_empty() {
+                                        item.media_url.clone()
+                                    } else {
+                                        item.thumb_url.clone()
+                                    };
+                                    if !media_url.is_empty() {
+                                        let _ = tx.send(WorkerCmd::SendPluginStickerMedia {
+                                            to_id: thread_id.to_string(),
+                                            is_group,
+                                            url: media_url,
+                                            label: item.label.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
             });
     }
 
@@ -1882,6 +2074,7 @@ impl ZaloGuiApp {
             StickerTab::Search => 3,
             StickerTab::Store => 4,
             StickerTab::Pack(cid) => 1000 + cid,
+            StickerTab::PluginPack(h) => 1_000_000_u64.wrapping_add(h),
         }
     }
 }

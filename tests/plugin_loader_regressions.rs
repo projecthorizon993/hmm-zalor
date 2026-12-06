@@ -589,3 +589,85 @@ fn on_load() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sticker_source_registers_zalo_and_custom_packs() {
+    let dir = sandbox();
+    fs::write(
+        dir.join("stk_ok.rhai"),
+        r#"# @plugin name=stk_ok version=1.0.0 permissions=stickers
+fn on_load() {
+    register_sticker_pack(#{
+        id: "zalo_custom",
+        name: "Zalo Custom",
+        cate_id: 77701,
+        sticker_type: 7,
+        thumbnail_template: "https://example.com/{cate_id}/{sticker_id}.png",
+        items: [
+            #{ id: "s1", sticker_id: 1001, label: "Wave" }
+        ]
+    });
+    register_sticker_pack(#{
+        id: "img_pack",
+        name: "Meme Pack",
+        items: [
+            #{
+                id: "m1",
+                thumb_url: "https://example.com/memes/m1_thumb.png",
+                media_url: "https://example.com/memes/m1.gif",
+                label: "Meme 1"
+            }
+        ]
+    });
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("stk_denied.rhai"),
+        r#"# @plugin name=stk_denied version=1.0.0 permissions=messages
+fn on_load() {
+    register_sticker_pack(#{
+        id: "blocked",
+        name: "Blocked Pack",
+        cate_id: 88801,
+        thumbnail_template: "https://blocked.example/{cate_id}/{sticker_id}.png",
+        items: [#{ id: "b1", sticker_id: 2001, label: "No" }]
+    });
+}
+"#,
+    )
+    .unwrap();
+
+    let bus = PluginBus::new(dir.clone(), String::new());
+    bus.load_all();
+
+    let packs = bus.sticker_packs();
+    assert_eq!(packs.len(), 2);
+    assert!(packs.iter().all(|p| p.plugin_name == "stk_ok"));
+    assert_eq!(packs[0].id, "zalo_custom");
+    assert_eq!(packs[0].items.len(), 1);
+    assert_eq!(packs[0].items[0].sticker_id, Some(1001));
+    assert_eq!(packs[1].id, "img_pack");
+    assert_eq!(packs[1].items[0].sticker_id, None);
+    assert_eq!(
+        packs[1].items[0].media_url,
+        "https://example.com/memes/m1.gif"
+    );
+
+    assert_eq!(
+        bus.resolve_sticker_url(77701, 1001).as_deref(),
+        Some("https://example.com/77701/1001.png")
+    );
+    assert_eq!(
+        bus.resolve_sticker_url(77701, 9999).as_deref(),
+        Some("https://example.com/77701/9999.png")
+    );
+    assert_eq!(bus.resolve_sticker_url(88801, 2001), None);
+
+    bus.set_plugin_enabled("stk_ok", false).unwrap();
+    assert!(bus.sticker_packs().is_empty());
+    assert_eq!(bus.resolve_sticker_url(77701, 1001), None);
+
+    let _ = fs::remove_dir_all(&dir);
+}

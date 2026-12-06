@@ -52,7 +52,11 @@ pub(super) fn render_sticker_widget(
     };
 
     let key = format!("stk_{cid}_{sid}");
-    let url = if cid == 0 && (1..=30).contains(&sid) {
+    let url = if let Some(custom_url) =
+        crate::plugins::bus().and_then(|b| b.resolve_sticker_url(cid, sid))
+    {
+        custom_url
+    } else if cid == 0 && (1..=30).contains(&sid) {
         format!("https://stc-chat.zdn.vn/images/stickers/default/thumb/{sid}.png")
     } else {
         format!("https://api.zaloapp.com/api/emoticon/sticker/webpc?eid={sid}&size=130")

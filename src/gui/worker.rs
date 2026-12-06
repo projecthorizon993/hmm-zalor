@@ -527,6 +527,14 @@ pub enum WorkerCmd {
         sticker_type: u32,
         is_group: bool,
     },
+    /// Download (or read local) custom plugin sticker image/GIF off the UI thread and
+    /// send it through the standard image/attachment path.
+    SendPluginStickerMedia {
+        to_id: String,
+        is_group: bool,
+        url: String,
+        label: String,
+    },
     /// Open a native picker and queue the chosen files in the composer.
     PickAttachments {
         mode: super::attachments::PickMode,
@@ -5597,6 +5605,124 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::task::spawn_blocking(move || {
                                 let batch = super::attachments::prepare_batch(paths);
                                 let _ = gui_tx_clone.send(GuiEvent::AttachmentsPrepared(batch));
+                                ctx_clone.request_repaint();
+                            });
+                        }
+                        WorkerCmd::SendPluginStickerMedia {
+                            to_id,
+                            is_group,
+                            url,
+                            label,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let resolved_path: Result<std::path::PathBuf, String> =
+                                    if url.starts_with("http://") || url.starts_with("https://") {
+                                        let client = reqwest::Client::builder()
+                                            .timeout(std::time::Duration::from_secs(15))
+                                            .build()
+                                            .unwrap_or_else(|_| reqwest::Client::new());
+                                        match client.get(&url).send().await {
+                                            Ok(resp) if resp.status().is_success() => {
+                                                let ct = resp
+                                                    .headers()
+                                                    .get(reqwest::header::CONTENT_TYPE)
+                                                    .and_then(|v| v.to_str().ok())
+                                                    .unwrap_or("")
+                                                    .to_ascii_lowercase();
+                                                let ext = if ct.contains("gif")
+                                                    || url.to_ascii_lowercase().ends_with(".gif")
+                                                {
+                                                    "gif"
+                                                } else if ct.contains("webp")
+                                                    || url.to_ascii_lowercase().ends_with(".webp")
+                                                {
+                                                    "webp"
+                                                } else if ct.contains("jpeg")
+                                                    || ct.contains("jpg")
+                                                    || url.to_ascii_lowercase().ends_with(".jpg")
+                                                    || url.to_ascii_lowercase().ends_with(".jpeg")
+                                                {
+                                                    "jpg"
+                                                } else {
+                                                    "png"
+                                                };
+                                                match resp.bytes().await {
+                                                    Ok(bytes) => {
+                                                        let mut h: u64 = 0xcbf29ce484222325;
+                                                        for b in url.as_bytes() {
+                                                            h ^= *b as u64;
+                                                            h = h.wrapping_mul(0x100000001b3);
+                                                        }
+                                                        let path = crate::account_manager::ensure_media_cache_dir()
+                                                            .join(format!("plugin_sticker_{h:016x}.{ext}"));
+                                                        if let Err(e) = std::fs::write(&path, &bytes) {
+                                                            Err(format!("Lỗi lưu nhãn dán tạm: {e}"))
+                                                        } else {
+                                                            Ok(path)
+                                                        }
+                                                    }
+                                                    Err(e) => Err(format!("Lỗi tải nhãn dán: {e}")),
+                                                }
+                                            }
+                                            Ok(resp) => Err(format!(
+                                                "Máy chủ trả về HTTP {}",
+                                                resp.status()
+                                            )),
+                                            Err(e) => Err(format!("Lỗi tải nhãn dán: {e}")),
+                                        }
+                                    } else {
+                                        let trimmed = url.strip_prefix("file://").unwrap_or(&url);
+                                        let p = std::path::PathBuf::from(trimmed);
+                                        if p.exists() {
+                                            Ok(p)
+                                        } else {
+                                            Err(format!("Không tìm thấy tệp nhãn dán: {trimmed}"))
+                                        }
+                                    };
+
+                                match resolved_path {
+                                    Ok(path) => {
+                                        let s = session_clone.lock().await.clone();
+                                        match crate::chat::send_attachment_in_layout(
+                                            &s, &to_id, is_group, &path, "", false, None,
+                                        )
+                                        .await
+                                        {
+                                            Ok((_resp, cm)) => {
+                                                let _ = gui_tx_clone.send(GuiEvent::AttachmentSent {
+                                                    thread_id: to_id,
+                                                    msg: cm,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                let err_s = e.to_string();
+                                                crate::logger::log_error(
+                                                    "gui::send_plugin_sticker",
+                                                    &err_s,
+                                                );
+                                                let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                                    thread_id: to_id,
+                                                    text: label,
+                                                    error: format!("Lỗi gửi nhãn dán: {err_s}"),
+                                                });
+                                            }
+                                        }
+                                    }
+                                    Err(err_s) => {
+                                        crate::logger::log_error(
+                                            "gui::send_plugin_sticker",
+                                            &err_s,
+                                        );
+                                        let _ = gui_tx_clone.send(GuiEvent::SendFailed {
+                                            thread_id: to_id,
+                                            text: label,
+                                            error: err_s,
+                                        });
+                                    }
+                                }
                                 ctx_clone.request_repaint();
                             });
                         }
