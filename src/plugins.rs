@@ -11,13 +11,16 @@
 //! Sandbox: no `import` / `eval`, ~100k operations and a 5 s wall-clock cap per
 //! run; a plugin that errors 3 runs in a row is disabled until its file changes.
 
+pub mod state;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 
-use rhai::{Array, Dynamic, Engine, Map, Scope};
+use rhai::{Array, Dynamic, Engine, Map, Scope, AST};
 
 use crate::chat::{ChatMessage, Thread};
+pub use state::{GlobalPluginState, PluginPermission};
 
 const MAX_PLUGINS: usize = 32;
 const MAX_CODE_BYTES: usize = 100_000;
@@ -32,7 +35,7 @@ const PLUGIN_KV_THREAD: &str = "__plugins__";
 /// One app event delivered to every enabled plugin.
 #[derive(Debug, Clone, Default)]
 pub struct PluginEvent {
-    /// `message` for now; more kinds can be added without breaking plugins.
+    /// Event kind (`message`, `send`, `command`, `call`, `ui_action`, `api`).
     pub kind: String,
     pub thread_id: String,
     pub thread_name: String,
@@ -91,36 +94,173 @@ pub struct PluginAction {
     pub sticker_type: u32,
 }
 
-/// Status snapshot of one loaded plugin (for UI / REST / MCP later).
+/// Status snapshot of one loaded plugin (for UI / REST / MCP).
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct PluginInfo {
     pub name: String,
+    pub kind: String,
     pub version: String,
+    pub description: String,
+    pub permissions: Vec<String>,
     pub file: String,
     pub enabled: bool,
+    pub error_disabled: bool,
     pub runs: u64,
     pub errors: u32,
     pub last_error: String,
 }
 
+#[derive(Debug, Clone, Default)]
+struct LifecycleHooks {
+    on_load: bool,
+    on_message: bool,
+    on_send: bool,
+    on_command: bool,
+    on_call: bool,
+    on_ui_action: bool,
+    on_api: bool,
+}
+
+impl LifecycleHooks {
+    fn from_ast(ast: &AST) -> Self {
+        let mut hooks = Self::default();
+        for f in ast.iter_functions() {
+            match (f.name, f.params.len()) {
+                ("on_load", 0) => hooks.on_load = true,
+                ("on_message", 1) => hooks.on_message = true,
+                ("on_send", 1) => hooks.on_send = true,
+                ("on_command", 1) => hooks.on_command = true,
+                ("on_call", 1) => hooks.on_call = true,
+                ("on_ui_action", 1) => hooks.on_ui_action = true,
+                ("on_api", 1) => hooks.on_api = true,
+                _ => {}
+            }
+        }
+        hooks
+    }
+
+    fn has_any(&self) -> bool {
+        self.on_load
+            || self.on_message
+            || self.on_send
+            || self.on_command
+            || self.on_call
+            || self.on_ui_action
+            || self.on_api
+    }
+
+    fn handler_for_event(&self, kind: &str) -> Option<&'static str> {
+        match kind {
+            "message" if self.on_message => Some("on_message"),
+            "send" if self.on_send => Some("on_send"),
+            "command" if self.on_command => Some("on_command"),
+            "call" if self.on_call => Some("on_call"),
+            "ui_action" if self.on_ui_action => Some("on_ui_action"),
+            "api" if self.on_api => Some("on_api"),
+            _ => None,
+        }
+    }
+}
+
 struct LoadedPlugin {
     name: String,
     version: String,
+    description: String,
+    permissions: Vec<PluginPermission>,
     path: PathBuf,
     mtime: Option<SystemTime>,
-    code: String,
+    ast: Option<AST>,
+    compile_error: Option<String>,
+    hooks: LifecycleHooks,
+    loaded_hook_ran: bool,
     enabled: bool,
+    error_disabled: bool,
     runs: u64,
     errors: u32,
     last_error: String,
 }
 
-/// Parse the `# @plugin name=... version=... enabled=...` header comment.
-/// Falls back to the file stem when the header is missing.
-fn parse_manifest(code: &str, fallback_name: &str) -> (String, String, bool) {
+struct RunTarget {
+    path: PathBuf,
+    name: String,
+    ast: Option<AST>,
+    compile_error: Option<String>,
+    hooks: LifecycleHooks,
+}
+
+struct RunOutcome {
+    path: PathBuf,
+    ran: bool,
+    ok: bool,
+    error: Option<String>,
+}
+
+struct PluginManifest {
+    name: String,
+    version: String,
+    enabled: bool,
+    description: String,
+    permissions: Vec<PluginPermission>,
+}
+
+fn split_manifest_tokens(meta: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let chars: Vec<char> = meta.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let key_start = i;
+        while i < chars.len() && chars[i] != '=' && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() || chars[i] != '=' {
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        let key: String = chars[key_start..i].iter().collect();
+        i += 1;
+        let val = if i < chars.len() && chars[i] == '"' {
+            i += 1;
+            let mut buf = String::new();
+            while i < chars.len() && chars[i] != '"' {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 1;
+                }
+                buf.push(chars[i]);
+                i += 1;
+            }
+            if i < chars.len() && chars[i] == '"' {
+                i += 1;
+            }
+            buf
+        } else {
+            let val_start = i;
+            while i < chars.len() && !chars[i].is_whitespace() {
+                i += 1;
+            }
+            chars[val_start..i].iter().collect()
+        };
+        out.push((key, val));
+    }
+    out
+}
+
+/// Parse the `# @plugin name=... version=... enabled=... permissions=... description=...`
+/// header comment. Falls back to the file stem and `messages` permission when omitted.
+fn parse_manifest(code: &str, fallback_name: &str) -> PluginManifest {
     let mut name = fallback_name.to_string();
     let mut version = "0.0.0".to_string();
     let mut enabled = true;
+    let mut description = String::new();
+    let mut permissions: Option<Vec<PluginPermission>> = None;
+
     for line in code.lines() {
         let t = line.trim();
         if t.is_empty() {
@@ -128,22 +268,28 @@ fn parse_manifest(code: &str, fallback_name: &str) -> (String, String, bool) {
         }
         if let Some(rest) = t.strip_prefix('#').map(str::trim) {
             if let Some(meta) = rest.strip_prefix("@plugin") {
-                for tok in meta.split_whitespace() {
-                    if let Some((k, v)) = tok.split_once('=') {
-                        let v = v.trim_matches('"');
-                        match k {
-                            "name" if !v.is_empty() => name = v.to_string(),
-                            "version" if !v.is_empty() => version = v.to_string(),
-                            "enabled" => enabled = !matches!(v, "false" | "0" | "no"),
-                            _ => {}
-                        }
+                for (k, v) in split_manifest_tokens(meta) {
+                    match k.as_str() {
+                        "name" if !v.is_empty() => name = v,
+                        "version" if !v.is_empty() => version = v,
+                        "enabled" => enabled = !matches!(v.as_str(), "false" | "0" | "no"),
+                        "description" => description = v,
+                        "permissions" => permissions = Some(PluginPermission::parse_list(&v)),
+                        _ => {}
                     }
                 }
             }
         }
         break;
     }
-    (name, version, enabled)
+
+    PluginManifest {
+        name,
+        version,
+        enabled,
+        description,
+        permissions: permissions.unwrap_or_else(|| vec![PluginPermission::Messages]),
+    }
 }
 
 fn push_log(logs: &Arc<Mutex<Vec<String>>>, plugin: &str, level: &str, msg: &str) {
@@ -161,6 +307,39 @@ fn current_db(db: &Arc<Mutex<String>>) -> String {
     db.lock().map(|d| d.clone()).unwrap_or_default()
 }
 
+fn dynamic_to_json(val: Dynamic) -> serde_json::Value {
+    if val.is_unit() {
+        serde_json::Value::Null
+    } else if let Ok(b) = val.as_bool() {
+        serde_json::Value::Bool(b)
+    } else if let Ok(i) = val.as_int() {
+        serde_json::Value::from(i)
+    } else if let Ok(f) = val.as_float() {
+        serde_json::json!(f)
+    } else if val.is_string() {
+        serde_json::Value::String(val.into_string().unwrap_or_default())
+    } else if val.is_array() {
+        let arr = val.cast::<Array>();
+        serde_json::Value::Array(arr.into_iter().map(dynamic_to_json).collect())
+    } else if val.is_map() {
+        let map = val.cast::<Map>();
+        let mut obj = serde_json::Map::new();
+        for (k, v) in map {
+            obj.insert(k.to_string(), dynamic_to_json(v));
+        }
+        serde_json::Value::Object(obj)
+    } else {
+        serde_json::Value::String(val.to_string())
+    }
+}
+
+fn build_compile_engine() -> Engine {
+    let mut engine = Engine::new();
+    engine.disable_symbol("import");
+    engine.disable_symbol("eval");
+    engine
+}
+
 /// Build the sandboxed per-plugin engine. Host functions only touch the action
 /// outbox, the log ring, and the local SQLite store through the bus db path.
 fn build_engine(
@@ -169,9 +348,7 @@ fn build_engine(
     actions: Arc<Mutex<Vec<PluginAction>>>,
     logs: Arc<Mutex<Vec<String>>>,
 ) -> Engine {
-    let mut engine = Engine::new();
-    engine.disable_symbol("import");
-    engine.disable_symbol("eval");
+    let mut engine = build_compile_engine();
     engine.set_max_operations(MAX_OPERATIONS);
     let start = Instant::now();
     engine.on_progress(move |_ops| {
@@ -308,16 +485,28 @@ fn build_engine(
 pub struct PluginBus {
     dir: PathBuf,
     db_path: Mutex<String>,
+    state: Mutex<GlobalPluginState>,
     plugins: Mutex<Vec<LoadedPlugin>>,
     actions: Mutex<Vec<PluginAction>>,
     logs: Mutex<Vec<String>>,
 }
 
 impl PluginBus {
+    fn state_dir_for(dir: &Path) -> PathBuf {
+        if dir.file_name().and_then(|s| s.to_str()) == Some("plugins") {
+            if let Some(parent) = dir.parent() {
+                return parent.to_path_buf();
+            }
+        }
+        dir.to_path_buf()
+    }
+
     pub fn new(dir: PathBuf, db_path: String) -> Self {
+        let state = GlobalPluginState::load(&Self::state_dir_for(&dir));
         Self {
             dir,
             db_path: Mutex::new(db_path),
+            state: Mutex::new(state),
             plugins: Mutex::new(Vec::new()),
             actions: Mutex::new(Vec::new()),
             logs: Mutex::new(Vec::new()),
@@ -326,6 +515,10 @@ impl PluginBus {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        Self::state_dir_for(&self.dir)
     }
 
     /// Point host functions at the active account's SQLite db.
@@ -351,7 +544,7 @@ impl PluginBus {
         out
     }
 
-    fn load_file(&self, path: &Path) -> Option<LoadedPlugin> {
+    fn load_file(&self, path: &Path, state: &GlobalPluginState) -> Option<LoadedPlugin> {
         let code = std::fs::read_to_string(path).ok()?;
         if code.len() > MAX_CODE_BYTES {
             return None;
@@ -361,128 +554,335 @@ impl PluginBus {
             .and_then(|s| s.to_str())
             .unwrap_or("plugin")
             .to_string();
-        let (name, version, enabled) = parse_manifest(&code, &stem);
+        let manifest = parse_manifest(&code, &stem);
+        let enabled = state.is_enabled(&manifest.name, manifest.enabled);
         let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let compile_engine = build_compile_engine();
+        let (ast, compile_error, hooks) = match compile_engine.compile(&code) {
+            Ok(ast) => {
+                let hooks = LifecycleHooks::from_ast(&ast);
+                (Some(ast), None, hooks)
+            }
+            Err(e) => (
+                None,
+                Some(format!("compile: {e}")),
+                LifecycleHooks::default(),
+            ),
+        };
         Some(LoadedPlugin {
-            name,
-            version,
+            name: manifest.name,
+            version: manifest.version,
+            description: manifest.description,
+            permissions: manifest.permissions,
             path: path.to_path_buf(),
             mtime,
-            code,
+            ast,
+            compile_error,
+            hooks,
+            loaded_hook_ran: false,
             enabled,
+            error_disabled: false,
             runs: 0,
             errors: 0,
             last_error: String::new(),
         })
     }
 
-    /// Initial load of every `*.rhai` file in the plugins dir.
-    pub fn load_all(&self) {
-        let mut plugins = match self.plugins.lock() {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        plugins.clear();
-        for (path, _mtime) in self.scan_files() {
-            if plugins.len() >= MAX_PLUGINS {
-                break;
-            }
-            if let Some(p) = self.load_file(&path) {
-                plugins.push(p);
+    fn run_on_load_hooks(&self, targets: Vec<RunTarget>) {
+        if targets.is_empty() {
+            return;
+        }
+        let db_path = self.db_path.lock().map(|d| d.clone()).unwrap_or_default();
+        let mut outcomes: Vec<(PathBuf, Option<String>)> = Vec::with_capacity(targets.len());
+        for target in targets {
+            let Some(ast) = target.ast else {
+                continue;
+            };
+            let actions: Arc<Mutex<Vec<PluginAction>>> = Arc::new(Mutex::new(Vec::new()));
+            let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let db = Arc::new(Mutex::new(db_path.clone()));
+            let engine = build_engine(&target.name, db, actions.clone(), logs.clone());
+            let mut scope = Scope::new();
+            scope.push("plugin_name", target.name.clone());
+            let err = match engine.call_fn::<Dynamic>(&mut scope, &ast, "on_load", ()) {
+                Ok(_) => None,
+                Err(e) => {
+                    let msg = e.to_string();
+                    push_log(&logs, &target.name, "error", &msg);
+                    Some(msg)
+                }
+            };
+            Self::flush_run(&logs, &actions, &self.logs, &self.actions);
+            outcomes.push((target.path, err));
+        }
+
+        if let Ok(mut plugins) = self.plugins.lock() {
+            for (path, err) in outcomes {
+                if let Some(p) = plugins.iter_mut().find(|p| p.path == path) {
+                    p.loaded_hook_ran = true;
+                    if let Some(msg) = err {
+                        p.errors += 1;
+                        p.last_error = msg;
+                        if p.errors >= MAX_CONSECUTIVE_ERRORS {
+                            p.error_disabled = true;
+                        }
+                    }
+                }
             }
         }
+    }
+
+    /// Initial load of every `*.rhai` file in the plugins dir.
+    pub fn load_all(&self) {
+        let state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
+        let files = self.scan_files();
+        let mut on_load_targets = Vec::new();
+        {
+            let mut plugins = match self.plugins.lock() {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            plugins.clear();
+            for (path, _mtime) in files {
+                if plugins.len() >= MAX_PLUGINS {
+                    break;
+                }
+                if let Some(p) = self.load_file(&path, &state) {
+                    if p.enabled && !p.error_disabled && p.hooks.on_load && !p.loaded_hook_ran {
+                        on_load_targets.push(RunTarget {
+                            path: p.path.clone(),
+                            name: p.name.clone(),
+                            ast: p.ast.clone(),
+                            compile_error: p.compile_error.clone(),
+                            hooks: p.hooks.clone(),
+                        });
+                    }
+                    plugins.push(p);
+                }
+            }
+        }
+        self.run_on_load_hooks(on_load_targets);
+    }
+
+    /// Reload global state and every `*.rhai` file from disk.
+    pub fn reload_all(&self) {
+        let fresh_state = GlobalPluginState::load(&self.state_dir());
+        if let Ok(mut s) = self.state.lock() {
+            *s = fresh_state;
+        }
+        self.load_all();
+    }
+
+    /// Persist an explicit enable/disable toggle for a loaded plugin.
+    pub fn set_plugin_enabled(&self, name: &str, enabled: bool) -> Result<(), String> {
+        let mut on_load_target = None;
+        {
+            let mut plugins = self
+                .plugins
+                .lock()
+                .map_err(|_| "plugins lock poisoned".to_string())?;
+            let Some(p) = plugins.iter_mut().find(|p| p.name == name) else {
+                return Err(format!("plugin not found: {name}"));
+            };
+            p.enabled = enabled;
+            if enabled {
+                p.error_disabled = false;
+                p.errors = 0;
+                p.last_error.clear();
+                if p.hooks.on_load && !p.loaded_hook_ran {
+                    on_load_target = Some(RunTarget {
+                        path: p.path.clone(),
+                        name: p.name.clone(),
+                        ast: p.ast.clone(),
+                        compile_error: p.compile_error.clone(),
+                        hooks: p.hooks.clone(),
+                    });
+                }
+            }
+        }
+        {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| "state lock poisoned".to_string())?;
+            state.set_enabled(name, enabled);
+            state.save(&self.state_dir())?;
+        }
+        if let Some(target) = on_load_target {
+            self.run_on_load_hooks(vec![target]);
+        }
+        Ok(())
     }
 
     /// Hot reload: drop removed files, recompile changed/new ones, keep stats
     /// for untouched plugins. Cheap enough to call on every event batch.
     pub fn reload_if_changed(&self) {
         let files = self.scan_files();
-        let mut plugins = match self.plugins.lock() {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        plugins.retain(|p| files.iter().any(|(fp, _)| *fp == p.path));
-        for (path, mtime) in &files {
-            let existing = plugins.iter().find(|p| p.path == *path);
-            let changed = match existing {
-                Some(p) => p.mtime != *mtime,
-                None => true,
+        let state = self.state.lock().map(|s| s.clone()).unwrap_or_default();
+        let mut on_load_targets = Vec::new();
+        {
+            let mut plugins = match self.plugins.lock() {
+                Ok(p) => p,
+                Err(_) => return,
             };
-            if !changed {
-                continue;
-            }
-            if let Some(mut p) = self.load_file(path) {
-                if let Some(old) = existing {
-                    p.runs = old.runs;
-                    p.errors = old.errors;
-                    p.last_error = old.last_error.clone();
+            plugins.retain(|p| files.iter().any(|(fp, _)| *fp == p.path));
+            for (path, mtime) in &files {
+                let existing = plugins.iter().find(|p| p.path == *path);
+                let changed = match existing {
+                    Some(p) => p.mtime != *mtime,
+                    None => true,
+                };
+                if !changed {
+                    continue;
                 }
-                if let Some(pos) = plugins.iter().position(|q| q.path == *path) {
-                    plugins[pos] = p;
-                } else if plugins.len() < MAX_PLUGINS {
-                    plugins.push(p);
+                if let Some(mut p) = self.load_file(path, &state) {
+                    if let Some(old) = existing {
+                        p.runs = old.runs;
+                    }
+                    if p.enabled && !p.error_disabled && p.hooks.on_load && !p.loaded_hook_ran {
+                        on_load_targets.push(RunTarget {
+                            path: p.path.clone(),
+                            name: p.name.clone(),
+                            ast: p.ast.clone(),
+                            compile_error: p.compile_error.clone(),
+                            hooks: p.hooks.clone(),
+                        });
+                    }
+                    if let Some(pos) = plugins.iter().position(|q| q.path == *path) {
+                        plugins[pos] = p;
+                    } else if plugins.len() < MAX_PLUGINS {
+                        plugins.push(p);
+                    }
                 }
             }
         }
+        self.run_on_load_hooks(on_load_targets);
     }
 
     /// Receiver entry point: run every enabled plugin against one event and
     /// collect the actions they enqueued.
     pub fn emit(&self, ev: &PluginEvent) {
+        let _ = self.emit_with_result(ev);
+    }
+
+    /// Dispatch an event to every enabled plugin, returning structured JSON
+    /// values from lifecycle hooks that return non-unit values.
+    pub fn emit_with_result(&self, ev: &PluginEvent) -> Vec<(String, serde_json::Value)> {
         self.reload_if_changed();
         let ev_map = ev.to_map();
-        let mut plugins = match self.plugins.lock() {
-            Ok(p) => p,
-            Err(_) => return,
+        let mut targets: Vec<RunTarget> = match self.plugins.lock() {
+            Ok(ps) => ps
+                .iter()
+                .filter(|p| p.enabled && !p.error_disabled)
+                .map(|p| RunTarget {
+                    path: p.path.clone(),
+                    name: p.name.clone(),
+                    ast: p.ast.clone(),
+                    compile_error: p.compile_error.clone(),
+                    hooks: p.hooks.clone(),
+                })
+                .collect(),
+            Err(_) => return Vec::new(),
         };
-        if plugins.is_empty() {
-            return;
+        if targets.is_empty() {
+            return Vec::new();
         }
-        for p in plugins.iter_mut() {
-            if !p.enabled {
-                continue;
-            }
+        targets.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let db_path = self.db_path.lock().map(|d| d.clone()).unwrap_or_default();
+        let mut results = Vec::new();
+        let mut outcomes = Vec::with_capacity(targets.len());
+
+        for target in targets {
             let actions: Arc<Mutex<Vec<PluginAction>>> = Arc::new(Mutex::new(Vec::new()));
             let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-            let db = Arc::new(Mutex::new(
-                self.db_path.lock().map(|d| d.clone()).unwrap_or_default(),
-            ));
-            let engine = build_engine(&p.name, db, actions.clone(), logs.clone());
-            let ast = match engine.compile(&p.code) {
-                Ok(a) => a,
-                Err(e) => {
-                    p.runs += 1;
-                    p.errors += 1;
-                    p.last_error = format!("compile: {e}");
-                    push_log(&logs, &p.name, "error", &p.last_error);
-                    if p.errors >= MAX_CONSECUTIVE_ERRORS {
-                        p.enabled = false;
-                    }
-                    Self::flush_run(&logs, &actions, &self.logs, &self.actions);
-                    continue;
-                }
+            let db = Arc::new(Mutex::new(db_path.clone()));
+
+            let Some(ast) = target.ast else {
+                let err = target
+                    .compile_error
+                    .unwrap_or_else(|| "compile: unknown error".to_string());
+                push_log(&logs, &target.name, "error", &err);
+                Self::flush_run(&logs, &actions, &self.logs, &self.actions);
+                outcomes.push(RunOutcome {
+                    path: target.path,
+                    ran: true,
+                    ok: false,
+                    error: Some(err),
+                });
+                continue;
             };
+
+            let handler = target.hooks.handler_for_event(&ev.kind);
+            let use_legacy = handler.is_none() && !target.hooks.has_any() && ev.kind == "message";
+            if handler.is_none() && !use_legacy {
+                continue;
+            }
+
+            let engine = build_engine(&target.name, db, actions.clone(), logs.clone());
             let mut scope = Scope::new();
             scope.push("ev", Dynamic::from(ev_map.clone()));
-            scope.push("plugin_name", p.name.clone());
-            let res = engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast);
-            p.runs += 1;
+            scope.push("plugin_name", target.name.clone());
+
+            let res = if let Some(fn_name) = handler {
+                engine.call_fn::<Dynamic>(
+                    &mut scope,
+                    &ast,
+                    fn_name,
+                    (Dynamic::from(ev_map.clone()),),
+                )
+            } else {
+                engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast)
+            };
+
             match res {
-                Ok(_) => {
-                    p.errors = 0;
-                    p.last_error.clear();
+                Ok(val) => {
+                    if !val.is_unit() {
+                        results.push((target.name.clone(), dynamic_to_json(val)));
+                    }
+                    outcomes.push(RunOutcome {
+                        path: target.path,
+                        ran: true,
+                        ok: true,
+                        error: None,
+                    });
                 }
                 Err(e) => {
-                    p.errors += 1;
-                    p.last_error = e.to_string();
-                    push_log(&logs, &p.name, "error", &p.last_error);
-                    if p.errors >= MAX_CONSECUTIVE_ERRORS {
-                        p.enabled = false;
-                    }
+                    let msg = e.to_string();
+                    push_log(&logs, &target.name, "error", &msg);
+                    outcomes.push(RunOutcome {
+                        path: target.path,
+                        ran: true,
+                        ok: false,
+                        error: Some(msg),
+                    });
                 }
             }
             Self::flush_run(&logs, &actions, &self.logs, &self.actions);
         }
+
+        if let Ok(mut plugins) = self.plugins.lock() {
+            for outcome in outcomes {
+                if !outcome.ran {
+                    continue;
+                }
+                if let Some(p) = plugins.iter_mut().find(|p| p.path == outcome.path) {
+                    p.runs += 1;
+                    if outcome.ok {
+                        p.errors = 0;
+                        p.last_error.clear();
+                    } else {
+                        p.errors += 1;
+                        p.last_error = outcome.error.unwrap_or_default();
+                        if p.errors >= MAX_CONSECUTIVE_ERRORS {
+                            p.error_disabled = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        results
     }
 
     fn flush_run(
@@ -518,9 +918,17 @@ impl PluginBus {
                 .iter()
                 .map(|p| PluginInfo {
                     name: p.name.clone(),
+                    kind: "rhai".to_string(),
                     version: p.version.clone(),
+                    description: p.description.clone(),
+                    permissions: p
+                        .permissions
+                        .iter()
+                        .map(|perm| perm.as_str().to_string())
+                        .collect(),
                     file: p.path.display().to_string(),
-                    enabled: p.enabled,
+                    enabled: p.enabled && !p.error_disabled,
+                    error_disabled: p.error_disabled,
                     runs: p.runs,
                     errors: p.errors,
                     last_error: p.last_error.clone(),

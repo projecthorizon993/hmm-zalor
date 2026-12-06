@@ -146,3 +146,106 @@ fn manifest_defaults_and_disable_flag() {
     assert!(bus.drain_actions().is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ast_lifecycle_routes_handlers_and_returns_structured_values() {
+    let dir = sandbox();
+    let db = dir.join("acc_history.db");
+    fs::write(
+        dir.join("lifecycle.rhai"),
+        r#"# @plugin name=lifecycle version=2.0.0 permissions=messages,calls description="Lifecycle test"
+fn on_load() {
+    let n = kv_get("loads");
+    if n == "" {
+        kv_set("loads", "1");
+    } else {
+        kv_set("loads", `${n}+1`);
+    }
+}
+fn on_message(ev) {
+    send_text(ev["thread_id"], `msg:${ev["text"]}`);
+}
+fn on_send(ev) {
+    #{ action: "modify", text: "edited" }
+}
+"#,
+    )
+    .unwrap();
+
+    let bus = PluginBus::new(dir.clone(), db.to_string_lossy().to_string());
+    bus.load_all();
+    let snap = bus.snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].kind, "rhai");
+    assert_eq!(snap[0].description, "Lifecycle test");
+    assert_eq!(snap[0].permissions, vec!["messages", "calls"]);
+
+    bus.emit(&PluginEvent::message(&thread(), &incoming_msg()));
+    let actions = bus.drain_actions();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].text, "msg:hello plugin");
+
+    let send_ev = PluginEvent {
+        kind: "send".into(),
+        thread_id: "t1".into(),
+        text: "original".into(),
+        ..Default::default()
+    };
+    let results = bus.emit_with_result(&send_ev);
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].0, "lifecycle");
+    assert_eq!(results[0].1["action"], "modify");
+    assert_eq!(results[0].1["text"], "edited");
+
+    let store = zalo_rust::store::MessageStore::open(&db.to_string_lossy()).unwrap();
+    assert_eq!(
+        store
+            .thread_kv_get("__plugins__", "plugin_lifecycle__loads")
+            .as_deref(),
+        Some("1")
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_rhai_ignores_non_message_events() {
+    let dir = sandbox();
+    fs::write(
+        dir.join("legacy.rhai"),
+        "send_text(ev[\"thread_id\"], \"ran\");\n",
+    )
+    .unwrap();
+    let bus = PluginBus::new(dir.clone(), String::new());
+    bus.load_all();
+
+    let call_ev = PluginEvent {
+        kind: "call".into(),
+        thread_id: "t1".into(),
+        ..Default::default()
+    };
+    bus.emit(&call_ev);
+    assert!(bus.drain_actions().is_empty());
+
+    bus.emit(&PluginEvent::message(&thread(), &incoming_msg()));
+    let actions = bus.drain_actions();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].text, "ran");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn global_state_persists_enable_toggle_across_bus_restarts() {
+    let dir = sandbox();
+    fs::write(dir.join("demo.rhai"), "# @plugin name=demo\n").unwrap();
+    {
+        let bus = PluginBus::new(dir.clone(), String::new());
+        bus.load_all();
+        assert!(bus.snapshot()[0].enabled);
+        bus.set_plugin_enabled("demo", false).unwrap();
+        assert!(!bus.snapshot()[0].enabled);
+    }
+    let bus2 = PluginBus::new(dir.clone(), String::new());
+    bus2.load_all();
+    assert!(!bus2.snapshot()[0].enabled);
+    let _ = fs::remove_dir_all(&dir);
+}
