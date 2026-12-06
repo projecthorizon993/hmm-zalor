@@ -972,6 +972,7 @@ impl PluginBus {
     /// values from lifecycle hooks that return non-unit values.
     pub fn emit_with_result(&self, ev: &PluginEvent) -> Vec<(String, serde_json::Value)> {
         self.reload_if_changed();
+        let mut results = Vec::new();
         let ev_map = ev.to_map();
         let mut targets: Vec<RunTarget> = match self.plugins.lock() {
             Ok(ps) => ps
