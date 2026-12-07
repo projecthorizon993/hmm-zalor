@@ -5365,11 +5365,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         && !url.starts_with("https://")
                                     {
                                         let allow_internal_local = (key.starts_with("avt_")
-                                            || key.starts_with("thumb_"))
+                                            || key.starts_with("thumb_")
+                                            || key.starts_with("hd_"))
                                             && url.starts_with("local://");
                                         let local_url = url.clone();
                                         let media_cache_root =
                                             crate::account_manager::ensure_media_cache_dir();
+                                        let photos_root =
+                                            crate::storage_manager::ensure_media_category_dir(
+                                                &crate::account_manager::active_uin(),
+                                                crate::storage_manager::MediaCategory::Photos,
+                                            );
                                         let (local_bytes, rejected) =
                                             tokio::task::spawn_blocking(move || {
                                                 if allow_internal_local {
@@ -5383,11 +5389,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                     if has_parent {
                                                         return (None, true);
                                                     }
-                                                    if let (Ok(canon_root), Ok(canon_file)) = (
-                                                        std::fs::canonicalize(&media_cache_root),
-                                                        std::fs::canonicalize(rel),
-                                                    ) {
-                                                        if canon_file.starts_with(&canon_root)
+                                                    if let Ok(canon_file) =
+                                                        std::fs::canonicalize(rel)
+                                                    {
+                                                        let in_cache =
+                                                            std::fs::canonicalize(&media_cache_root)
+                                                                .is_ok_and(|r| {
+                                                                    canon_file.starts_with(&r)
+                                                                });
+                                                        let in_photos =
+                                                            std::fs::canonicalize(&photos_root)
+                                                                .is_ok_and(|r| {
+                                                                    canon_file.starts_with(&r)
+                                                                });
+                                                        if (in_cache || in_photos)
                                                             && canon_file.is_file()
                                                         {
                                                             return (
@@ -5415,22 +5430,27 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             .unwrap_or((None, true));
                                         (local_bytes, false, rejected, url.clone())
                                     } else {
-                                        let api_port =
-                                            crate::plugins::bus().and_then(|b| b.local_api_port());
                                         let fetch_url = crate::store::jxl_to_jpg_url(&url);
-                                        let url_ok = crate::plugins::validate_outbound_url_async(
-                                            &url, api_port,
-                                        )
-                                        .await
-                                        .is_ok();
-                                        let fetch_ok = if fetch_url != url {
-                                            crate::plugins::validate_outbound_url_async(
-                                                &fetch_url, api_port,
+                                        let (url_ok, fetch_ok) = if key.starts_with("pstk_") {
+                                            let api_port = crate::plugins::bus()
+                                                .and_then(|b| b.local_api_port());
+                                            let u_ok = crate::plugins::validate_outbound_url_async(
+                                                &url, api_port,
                                             )
                                             .await
-                                            .is_ok()
+                                            .is_ok();
+                                            let f_ok = if fetch_url != url {
+                                                crate::plugins::validate_outbound_url_async(
+                                                    &fetch_url, api_port,
+                                                )
+                                                .await
+                                                .is_ok()
+                                            } else {
+                                                u_ok
+                                            };
+                                            (u_ok, f_ok)
                                         } else {
-                                            url_ok
+                                            (true, true)
                                         };
                                         if !url_ok || !fetch_ok {
                                             (None, false, true, url.clone())
