@@ -274,9 +274,31 @@ async fn dynamic_rest_and_mcp_track_account_switches_and_logout_isolation() {
     assert!(explicit_db.exists());
 }
 
+struct TempDirOnly {
+    temp_dir: PathBuf,
+}
+
+impl TempDirOnly {
+    fn new() -> Self {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ctdo-api-mcp-plugins-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        Self { temp_dir }
+    }
+}
+
+impl Drop for TempDirOnly {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
 #[tokio::test]
 async fn api_mcp_lists_toggles_and_routes_plugins() {
-    let guard = TempCwdGuard::new();
+    let guard = TempDirOnly::new();
     let plugins_dir = guard.temp_dir.join("plugins");
     fs::create_dir_all(&plugins_dir).unwrap();
     fs::write(
