@@ -1419,7 +1419,7 @@ pub async fn import_mobile_backup_container(
                 cli_msg_id.to_string()
             };
 
-            let mut text = content_opt.unwrap_or_default().trim().to_string();
+            let mut text = content_opt.as_deref().unwrap_or_default().trim().to_string();
             let mut msg_type = "webchat".to_string();
 
             if text.is_empty() {
@@ -3405,6 +3405,7 @@ mod sync_photo_tests {
                 ..Default::default()
             }],
             quote: None,
+            ..Default::default()
         };
         let sm = decode_sync_v2_proto_message(msg, "t1", "999", "Me", "Peer");
         assert_eq!(sm.msg_type, "chat.photo");
