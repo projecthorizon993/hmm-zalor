@@ -1419,7 +1419,7 @@ pub async fn import_mobile_backup_container(
                 cli_msg_id.to_string()
             };
 
-            let mut text = content_opt.unwrap_or_default().trim().to_string();
+            let mut text = content_opt.as_deref().unwrap_or_default().trim().to_string();
             let mut msg_type = "webchat".to_string();
 
             if text.is_empty() {
@@ -1454,6 +1454,14 @@ pub async fn import_mobile_backup_container(
                 }
             }
 
+            let mut raw_json = String::new();
+            if msg_type_num == 3 {
+                raw_json = extract_sync_v1_photo_raw_json(
+                    content_opt.as_deref(),
+                    bin_net_opt.as_deref(),
+                );
+            }
+
             let sm = StoredMessage {
                 msg_id,
                 thread_id: thread_id.clone(),
@@ -1463,7 +1471,7 @@ pub async fn import_mobile_backup_container(
                 msg_type,
                 ts,
                 is_outgoing,
-                raw_json: String::new(),
+                raw_json,
             };
 
             if store.upsert_message(&sm).unwrap_or(false) {
@@ -2810,12 +2818,43 @@ fn decode_sync_v2_proto_message(
                         }) {
                             raw_meta.insert("photo_original_url".into(), serde_json::json!(original));
                         }
-                        if !raw_meta.contains_key("link_thumb") {
-                            if let Some(orig) = raw_meta.get("link_url").cloned() {
-                                raw_meta.insert("link_thumb".into(), orig);
-                            }
-                        }
                         raw_meta.insert("link_url".into(), serde_json::json!(hd));
+                    }
+                    if !raw_meta.contains_key("link_url") {
+                        if let Some(fallback_url) = params_obj.as_ref().and_then(|p| {
+                            ["oriUrl", "normalUrl", "url", "hd"]
+                                .iter()
+                                .find_map(|k| p.get(*k).and_then(|v| v.as_str()))
+                                .filter(|s| {
+                                    !s.is_empty() && crate::chat::is_safe_external_image_url(s)
+                                })
+                        }) {
+                            raw_meta.insert("link_url".into(), serde_json::json!(fallback_url));
+                        }
+                    }
+                    if !raw_meta.contains_key("link_thumb") {
+                        if let Some(fallback_thumb) = params_obj
+                            .as_ref()
+                            .and_then(|p| {
+                                ["thumb", "thumbUrl", "smallUrl", "normalUrl", "hd"]
+                                    .iter()
+                                    .find_map(|k| p.get(*k).and_then(|v| v.as_str()))
+                                    .filter(|s| {
+                                        !s.is_empty()
+                                            && crate::chat::is_safe_external_image_url(s)
+                                    })
+                            })
+                            .map(str::to_string)
+                            .or_else(|| {
+                                raw_meta
+                                    .get("link_url")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                            })
+                        {
+                            raw_meta
+                                .insert("link_thumb".into(), serde_json::json!(fallback_thumb));
+                        }
                     }
                     if text.trim().is_empty()
                         || (text.len() > 20 && !text.contains(' ') && !text.starts_with('['))
@@ -3305,4 +3344,85 @@ pub(crate) async fn import_sync_v2_messages_inner(
     // không còn file temp sync_v2_*.bin/json của helper JS.
 
     Ok(imported)
+}
+
+fn extract_sync_v1_photo_raw_json(content: Option<&str>, bin_net: Option<&[u8]>) -> String {
+    let mut urls: Vec<String> = Vec::new();
+    let collect_from = |raw: &str, out: &mut Vec<String>| {
+        let mut rest = raw;
+        while let Some(pos) = rest.find("https://").or_else(|| rest.find("http://")) {
+            let sub = &rest[pos..];
+            let end = sub
+                .find(|c: char| c.is_control() || matches!(c, '"' | '\'' | '}' | ']' | '\\' | ' '))
+                .unwrap_or(sub.len());
+            let candidate = &sub[..end];
+            if crate::chat::is_safe_external_image_url(candidate)
+                && !out.iter().any(|u| u == candidate)
+            {
+                out.push(candidate.to_string());
+            }
+            rest = &sub[end.max(1)..];
+        }
+    };
+    if let Some(c) = content {
+        collect_from(c, &mut urls);
+    }
+    if let Some(bn) = bin_net {
+        let s_latin = String::from_utf8_lossy(bn);
+        collect_from(&s_latin, &mut urls);
+    }
+    if urls.is_empty() {
+        return String::new();
+    }
+    let link_url = urls[0].clone();
+    let link_thumb = urls.get(1).cloned().unwrap_or_else(|| link_url.clone());
+    serde_json::json!({
+        "link_src": "Hình ảnh Zalo",
+        "link_url": link_url,
+        "link_thumb": link_thumb,
+    })
+    .to_string()
+}
+
+#[cfg(test)]
+mod sync_photo_tests {
+    use super::*;
+
+    #[test]
+    fn sync_v2_photo_extracts_params_fallback_urls_when_href_and_thumb_empty() {
+        let msg = ParsedProtoMsg {
+            msg_type: 3,
+            sender_id: "123".into(),
+            global_id: "g1".into(),
+            client_id: 1,
+            timestamp: 1_700_000_000_000,
+            content: String::new(),
+            attaches: vec![ParsedProtoAttach {
+                params: Some(
+                    r#"{"normalUrl":"https://f1-zalo.zdn.vn/norm.jpg","thumbUrl":"https://f1-zalo.zdn.vn/thumb.jpg"}"#
+                        .into(),
+                ),
+                ..Default::default()
+            }],
+            quote: None,
+            ..Default::default()
+        };
+        let sm = decode_sync_v2_proto_message(msg, "t1", "999", "Me", "Peer");
+        assert_eq!(sm.msg_type, "chat.photo");
+        let v: serde_json::Value = serde_json::from_str(&sm.raw_json).unwrap();
+        assert_eq!(v["link_url"], "https://f1-zalo.zdn.vn/norm.jpg");
+        assert_eq!(v["link_thumb"], "https://f1-zalo.zdn.vn/thumb.jpg");
+    }
+
+    #[test]
+    fn sync_v1_photo_extracts_https_url_from_bin_net() {
+        let raw = extract_sync_v1_photo_raw_json(
+            None,
+            Some(b"\x08\x03\x12\x24https://f2-zalo.zdn.vn/photo.jpg\x1a\x02ok"),
+        );
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["link_src"], "Hình ảnh Zalo");
+        assert_eq!(v["link_url"], "https://f2-zalo.zdn.vn/photo.jpg");
+        assert_eq!(v["link_thumb"], "https://f2-zalo.zdn.vn/photo.jpg");
+    }
 }

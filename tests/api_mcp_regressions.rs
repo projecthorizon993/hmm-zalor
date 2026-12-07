@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use zalo_rust::api_mcp::{handle_mcp_request, handle_rest_request, run_local_http_server};
+use zalo_rust::api_mcp::{
+    format_http_status_line, handle_mcp_request, handle_rest_request, run_local_http_server,
+};
 use zalo_rust::session::{LoginInfo, Session};
 use zalo_rust::store::{self, MessageStore, StoredMessage, StoredThread};
 
@@ -270,4 +272,234 @@ async fn dynamic_rest_and_mcp_track_account_switches_and_logout_isolation() {
     assert_eq!(code, 200);
     assert_eq!(body["scheduled"]["text"], "scheduled for acc_1");
     assert!(explicit_db.exists());
+}
+
+struct TempDirOnly {
+    temp_dir: PathBuf,
+}
+
+impl TempDirOnly {
+    fn new() -> Self {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ctdo-api-mcp-plugins-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&temp_dir).unwrap();
+        Self { temp_dir }
+    }
+}
+
+impl Drop for TempDirOnly {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.temp_dir);
+    }
+}
+
+#[tokio::test]
+async fn api_mcp_lists_toggles_and_routes_plugins() {
+    let guard = TempDirOnly::new();
+    let plugins_dir = guard.temp_dir.join("plugins");
+    fs::create_dir_all(&plugins_dir).unwrap();
+    fs::write(
+        plugins_dir.join("api_echo.rhai"),
+        r#"# @plugin name=api_echo version=1.0.0 permissions=integration,messages
+fn on_api(ev) {
+    log("api hit: " + ev.route);
+    if ev.route == "forbidden" {
+        return #{ status: 403, body: #{ error: "denied" } };
+    }
+    if ev.route == "unavailable" {
+        return #{ status: 503, body: #{ error: "busy" } };
+    }
+    #{
+        status: 201,
+        body: #{ route: ev.route, echo: ev.text }
+    }
+}
+fn on_send(ev) {
+    if ev.text.contains("blockme") {
+        return #{ action: "cancel", reason: "policy" };
+    }
+    #{ action: "allow" }
+}
+"#,
+    )
+    .unwrap();
+
+    let bus = zalo_rust::plugins::init(plugins_dir.clone(), String::new());
+    bus.reload_all();
+
+    let session = Arc::new(Mutex::new(Session::new(false, false, false).unwrap()));
+
+    let (code, body) = handle_rest_request(&session, "GET", "/api/v1/plugins", "", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["ok"], true);
+    let plugins = body["plugins"].as_array().unwrap();
+    assert!(plugins
+        .iter()
+        .any(|p| p["name"] == "api_echo" && p["enabled"] == true));
+
+    let (code, body) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/plugins/ext/api_echo/ping",
+        "hello-plugin",
+        "",
+    )
+    .await;
+    assert_eq!(code, 201);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["data"]["route"], "ping");
+    assert_eq!(body["data"]["echo"], "hello-plugin");
+
+    let (code, body) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/plugins/api_echo/toggle",
+        r#"{"enabled":false}"#,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["enabled"], false);
+
+    let (code, body) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/plugins/ext/api_echo/ping",
+        "while-disabled",
+        "",
+    )
+    .await;
+    assert_eq!(code, 400);
+    assert_eq!(body["ok"], false);
+
+    let (code, body) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/plugins/api_echo/toggle",
+        r#"{"enabled":true}"#,
+        "",
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert_eq!(body["enabled"], true);
+
+    let (code, body) = handle_rest_request(&session, "GET", "/api/v1/plugins/logs", "", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["ok"], true);
+    assert!(body["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l.as_str().unwrap_or("").contains("api hit: ping")));
+
+    let (code, body) =
+        handle_rest_request(&session, "POST", "/api/v1/plugins/reload", "", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(body["ok"], true);
+
+    let tools_resp = handle_mcp_request(
+        &session,
+        &json!({ "jsonrpc": "2.0", "id": 10, "method": "tools/list" }),
+        "",
+    )
+    .await
+    .unwrap();
+    let tool_names: Vec<&str> = tools_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "list_plugins",
+        "toggle_plugin",
+        "reload_plugins",
+        "plugin_logs",
+        "call_plugin_route",
+    ] {
+        assert!(tool_names.contains(&expected), "missing MCP tool {expected}");
+    }
+
+    let call_resp = handle_mcp_request(
+        &session,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "call_plugin_route",
+                "arguments": {
+                    "plugin_id": "api_echo",
+                    "route": "ping",
+                    "body": "mcp-hi"
+                }
+            }
+        }),
+        "",
+    )
+    .await
+    .unwrap();
+    assert_eq!(call_resp["result"]["isError"], false);
+    let text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["status"], 201);
+    assert_eq!(parsed["data"]["echo"], "mcp-hi");
+
+    let (code_403, body_403) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/plugins/ext/api_echo/forbidden",
+        "",
+        "",
+    )
+    .await;
+    assert_eq!(code_403, 403);
+    assert_eq!(body_403["ok"], false);
+    assert_eq!(format_http_status_line(code_403), "403 Forbidden");
+
+    let (code_503, body_503) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/plugins/ext/api_echo/unavailable",
+        "",
+        "",
+    )
+    .await;
+    assert_eq!(code_503, 503);
+    assert_eq!(body_503["ok"], false);
+    assert_eq!(format_http_status_line(code_503), "503 Service Unavailable");
+
+    let (send_code, send_body) = handle_rest_request(
+        &session,
+        "POST",
+        "/api/v1/messages/send",
+        r#"{"to_id":"t_1","text":"please blockme"}"#,
+        "",
+    )
+    .await;
+    assert_eq!(send_code, 400);
+    assert_eq!(send_body["cancelled"], true);
+    assert!(send_body["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("policy"));
+}
+
+#[test]
+fn format_http_status_line_preserves_custom_and_error_codes() {
+    assert_eq!(format_http_status_line(200), "200 OK");
+    assert_eq!(format_http_status_line(201), "201 Created");
+    assert_eq!(format_http_status_line(202), "202 Accepted");
+    assert_eq!(format_http_status_line(204), "204 No Content");
+    assert_eq!(format_http_status_line(400), "400 Bad Request");
+    assert_eq!(format_http_status_line(401), "401 Unauthorized");
+    assert_eq!(format_http_status_line(403), "403 Forbidden");
+    assert_eq!(format_http_status_line(404), "404 Not Found");
+    assert_eq!(format_http_status_line(503), "503 Service Unavailable");
+    assert_eq!(format_http_status_line(0), "500 Internal Server Error");
+    assert_eq!(format_http_status_line(999), "500 Internal Server Error");
 }

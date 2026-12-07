@@ -52,7 +52,11 @@ pub(super) fn render_sticker_widget(
     };
 
     let key = format!("stk_{cid}_{sid}");
-    let url = if cid == 0 && (1..=30).contains(&sid) {
+    let url = if let Some(custom_url) =
+        crate::plugins::bus().and_then(|b| b.resolve_sticker_url(cid, sid))
+    {
+        custom_url
+    } else if cid == 0 && (1..=30).contains(&sid) {
         format!("https://stc-chat.zdn.vn/images/stickers/default/thumb/{sid}.png")
     } else {
         format!("https://api.zaloapp.com/api/emoticon/sticker/webpc?eid={sid}&size=130")
@@ -4977,6 +4981,7 @@ pub(super) fn render_chat_bubble(
     preview_loading: bool,
     preview_error: Option<&str>,
     md: MdOptions,
+    plugin_badges: &[crate::plugins::PluginBadge],
 ) -> Option<BubbleAction> {
     let avail_w = (ui.available_width() - 8.0).max(140.0);
     let max_bubble_width = (avail_w * 0.72).clamp(140.0, 520.0).min(avail_w);
@@ -5476,6 +5481,7 @@ pub(super) fn render_chat_bubble(
                                     );
                                 }
                             }
+                            render_plugin_message_badges(ui, &msg.id, plugin_badges, pal);
                         });
                     });
                 if check_bubble_double_click_reply(
@@ -5680,6 +5686,7 @@ pub(super) fn render_chat_bubble(
                                     );
                                 }
                             }
+                            render_plugin_message_badges(ui, &msg.id, plugin_badges, pal);
                         });
                     });
                 if check_bubble_double_click_reply(
@@ -7161,6 +7168,40 @@ pub(super) fn render_hover_reaction_bar(
 }
 
 /// Vẽ bản dịch dưới tin gốc: đường kẻ + text nghiêng màu muted.
+fn render_plugin_message_badges(
+    ui: &mut egui::Ui,
+    msg_id: &str,
+    plugin_badges: &[crate::plugins::PluginBadge],
+    pal: &ThemePalette,
+) {
+    let matching: Vec<&crate::plugins::PluginBadge> = plugin_badges
+        .iter()
+        .filter(|b| {
+            b.target == "message"
+                && (b.target_id == msg_id || b.target_id == "*" || b.target_id.is_empty())
+        })
+        .take(3)
+        .collect();
+    if matching.is_empty() {
+        return;
+    }
+    ui.add_space(2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 2.0);
+        for b in matching {
+            let col = crate::gui::theme::parse_hex_color(&b.color).unwrap_or(pal.primary);
+            egui::Frame::none()
+                .fill(pal.soft_tint(col))
+                .stroke(Stroke::new(0.8_f32, pal.soft_stroke(col)))
+                .rounding(Rounding::same(4.0))
+                .inner_margin(Margin::symmetric(5.0, 1.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(&b.text).size(10.0).color(col).strong());
+                });
+        }
+    });
+}
+
 pub(super) fn render_translation(ui: &mut egui::Ui, msg: &ChatMessage, pal: &ThemePalette) {
     let Some(tr) = msg.translation.as_deref().filter(|t| !t.trim().is_empty()) else {
         return;

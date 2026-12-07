@@ -336,7 +336,14 @@ enum BgEvent {
     },
     MessageSent {
         thread_id: String,
+        local_id: Option<String>,
         text: String,
+    },
+    SendCancelled {
+        thread_id: String,
+        local_id: String,
+        original_text: String,
+        error: String,
     },
     AttachmentSent {
         thread_id: String,
@@ -1877,6 +1884,7 @@ impl<'a> TuiApp<'a> {
             reply_to_text: reply.as_ref().map(|m| m.text.clone()),
             ..Default::default()
         };
+        let local_id = msg.id.clone();
         if let Some(t) = self.threads.get_mut(self.selected_thread) {
             t.messages.push(msg);
             t.preview = text.clone();
@@ -1891,17 +1899,49 @@ impl<'a> TuiApp<'a> {
         let session = self.session_clone();
         let tx = self.bg_tx.clone();
         tokio::spawn(async move {
+            let final_text = if let Some(bus) = crate::plugins::bus().cloned() {
+                let hook_tid = to_id.clone();
+                let hook_text = text.clone();
+                match tokio::task::spawn_blocking(move || {
+                    bus.run_on_send(&hook_tid, &hook_text, is_group)
+                })
+                .await
+                {
+                    Ok(crate::plugins::SendHookResult::Cancel(reason)) => {
+                        let error = if reason.trim().is_empty() {
+                            "Tin nhắn đã bị plugin hủy".to_string()
+                        } else {
+                            format!("Plugin đã chặn gửi: {reason}")
+                        };
+                        let _ = tx.send(BgEvent::SendCancelled {
+                            thread_id: to_id,
+                            local_id,
+                            original_text: text,
+                            error,
+                        });
+                        return;
+                    }
+                    Ok(crate::plugins::SendHookResult::Allow(modified)) => modified,
+                    Err(_) => text,
+                }
+            } else {
+                text
+            };
             let result = match (&reply, is_group) {
-                (Some(q), true) => chat::send_quote_message(&session, &to_id, &text, q, true)
+                (Some(q), true) => {
+                    chat::send_quote_message(&session, &to_id, &final_text, q, true)
+                        .await
+                        .map(|_| ())
+                }
+                (Some(q), false) => {
+                    chat::send_quote_message(&session, &to_id, &final_text, q, false)
+                        .await
+                        .map(|_| ())
+                }
+                (None, true) => chat::send_group_message(&session, &to_id, &final_text)
                     .await
                     .map(|_| ()),
-                (Some(q), false) => chat::send_quote_message(&session, &to_id, &text, q, false)
-                    .await
-                    .map(|_| ()),
-                (None, true) => chat::send_group_message(&session, &to_id, &text)
-                    .await
-                    .map(|_| ()),
-                (None, false) => chat::send_message(&session, &to_id, &text)
+                (None, false) => chat::send_message(&session, &to_id, &final_text)
                     .await
                     .map(|_| ()),
             };
@@ -1909,7 +1949,8 @@ impl<'a> TuiApp<'a> {
                 Ok(()) => {
                     let _ = tx.send(BgEvent::MessageSent {
                         thread_id: to_id,
-                        text,
+                        local_id: Some(local_id),
+                        text: final_text,
                     });
                 }
                 Err(e) => {
@@ -2862,12 +2903,44 @@ impl<'a> TuiApp<'a> {
                         self.status = "Không có tin nhắn mới từ nhóm".into();
                     }
                 }
-                BgEvent::MessageSent { thread_id, text } => {
+                BgEvent::MessageSent {
+                    thread_id,
+                    local_id,
+                    text,
+                } => {
                     if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                        if let Some(ref lid) = local_id {
+                            if let Some(m) = t.messages.iter_mut().find(|m| m.id == *lid) {
+                                m.text = text.clone();
+                            }
+                        }
                         t.preview = text;
                     }
+                    self.persist_thread_by_id(&thread_id);
+                    self.save_threads_cache_prod();
                     self.bump_thread(&thread_id);
                     self.status = "Đã gửi tin nhắn".into();
+                }
+                BgEvent::SendCancelled {
+                    thread_id,
+                    local_id,
+                    original_text,
+                    error,
+                } => {
+                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                        t.messages.retain(|m| m.id != local_id);
+                        t.preview = t
+                            .messages
+                            .last()
+                            .map(|m| m.text.clone())
+                            .unwrap_or_default();
+                    }
+                    if self.input_text.is_empty() && !original_text.is_empty() {
+                        self.input_text = original_text;
+                    }
+                    self.persist_thread_by_id(&thread_id);
+                    self.save_threads_cache_prod();
+                    self.status = error;
                 }
                 BgEvent::AttachmentSent { thread_id, msg } => {
                     let mut appended = false;

@@ -80,6 +80,10 @@ fn main() -> Result<()> {
         });
     }
     let data_path = data_dir::initialize(&args)?;
+    if args.iter().any(|a| a == "--print-data-dir") {
+        println!("{}", data_path.display());
+        return Ok(());
+    }
     let plugins_dir = args
         .iter()
         .position(|a| a == "--plugins-dir")
@@ -87,10 +91,6 @@ fn main() -> Result<()> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| data_path.join("plugins"));
     let _ = plugins::init(plugins_dir, store::db_path_for_account(""));
-    if args.iter().any(|a| a == "--print-data-dir") {
-        println!("{}", data_path.display());
-        return Ok(());
-    }
     std::panic::set_hook(Box::new(|info| {
         use std::io::Write;
         let ts = std::time::SystemTime::now()
@@ -367,6 +367,9 @@ fn main() -> Result<()> {
     if let Some(port) = api_port {
         account_manager::set_active_uin(&cli_uin);
         if args.iter().any(|a| a == "--api-only") {
+            if let Some(b) = plugins::bus() {
+                b.set_local_api_port(Some(port));
+            }
             let shared = std::sync::Arc::new(tokio::sync::Mutex::new(s));
             println!("🌐 REST API & MCP HTTP server đang lắng nghe tại http://127.0.0.1:{port}/api/v1/status");
             return run_async(api_mcp::run_local_http_server(shared, port, cli_db));
@@ -464,6 +467,9 @@ fn main() -> Result<()> {
 
     run_async(async move {
     if let Some(port) = api_port {
+        if let Some(b) = plugins::bus() {
+            b.set_local_api_port(Some(port));
+        }
         let shared = std::sync::Arc::new(tokio::sync::Mutex::new(s.clone()));
         println!("🌐 REST API & MCP HTTP server đang lắng nghe tại http://127.0.0.1:{port}/api/v1/status");
         let api_db = cli_db.clone();
