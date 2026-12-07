@@ -516,7 +516,7 @@ fn ui_contributions_require_ui_permission_and_dispatch_click() {
     let dir = sandbox();
     fs::write(
         dir.join("ui_plugin.rhai"),
-        r#"# @plugin name=ui_plugin permissions=ui,messages
+        r##"# @plugin name=ui_plugin permissions=ui,messages
 fn on_load() {
     register_ui(#{
         badges: [#{ target: "thread", target_id: "t1", text: "VIP", color: "#2563EB" }],
@@ -532,7 +532,7 @@ fn on_ui_action(ev) {
         show_toast("Da tom tat");
     }
 }
-"#,
+"##,
     )
     .unwrap();
     fs::write(
