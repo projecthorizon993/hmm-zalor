@@ -321,7 +321,7 @@ fn on_send(ev) {
         r#"# @plugin name=b permissions=messages
 fn on_send(ev) {
     if ev["text"] == "hi!" {
-        return #{ action: "modify", text: `${ev["text"]}?` };
+        return #{ action: "modify", text: ev["text"] + "?" };
     }
     if ev["text"].contains("block") {
         return #{ action: "cancel", reason: "blocked" };
@@ -521,7 +521,7 @@ fn on_load() {
     register_ui(#{
         badges: [#{ target: "thread", target_id: "t1", text: "VIP", color: "#2563EB" }],
         quick_actions: [#{ id: "summarize", label: "Tom tat", tooltip: "Tom tat thread" }],
-        settings: [#{ key: "lang", label: "Ngon ngu", kind: "text", default: "vi" }],
+        settings: [#{ key: "lang", label: "Ngon ngu", kind: "text", default_value: "vi" }],
         theme_override: #{ primary_hex: "#1D4ED8", accent_hex: "#10B981" }
     });
     set_banner("b1", "Thong bao UI", "info");
