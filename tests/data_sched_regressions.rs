@@ -239,3 +239,15 @@ fn issue234_recover_stale_sending_messages_marks_failed_and_allows_edit() {
     assert!(after_edit[0].error_msg.is_empty());
     assert_eq!(after_edit[0].text, "ping updated");
 }
+
+#[test]
+fn deleting_an_account_removes_an_interrupted_startup_snapshot() {
+    let base = TempDirGuard::new("245-interrupted-snapshot");
+    let pending = base.path().join("accounts/123456_threads.startup-migration");
+    write_bytes(&pending, b"synthetic snapshot");
+    delete_saved_account_in(base.path(), "123456").unwrap();
+    assert!(
+        !pending.exists(),
+        "an interrupted migration must not restore deleted history"
+    );
+}

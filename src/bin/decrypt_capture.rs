@@ -15,8 +15,7 @@ use serde_json::Value;
 use zalo_rust::crypto::{decode_aes, parse_secret_key};
 
 fn candidate_keys(session_path: &str) -> Result<Vec<(String, Vec<u8>)>> {
-    let text = std::fs::read_to_string(session_path)?;
-    let saved: Value = serde_json::from_str(&text)?;
+    let saved: Value = zalo_rust::session_vault::read_session_value(std::path::Path::new(session_path))?;
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
     let mut push = |label: &str, k: Vec<u8>, out: &mut Vec<(String, Vec<u8>)>| {
@@ -86,7 +85,7 @@ fn main() -> Result<()> {
     let capture_path = args
         .get(2)
         .map(String::as_str)
-        .unwrap_or("re-notes/voicecall_capture.log");
+        .unwrap_or("docs/re-notes/voicecall_capture.log");
     let filter = args.get(3).map(String::as_str).unwrap_or("");
 
     let keys = candidate_keys(session_path)?;

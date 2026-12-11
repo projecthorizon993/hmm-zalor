@@ -508,8 +508,11 @@ fn qa_multi_account_snapshot_list_switch_and_delete_lifecycle() {
         switch_to_account("222000222", "111000111").unwrap();
         assert_eq!(zalo_rust::account_manager::active_uin(), "111000111");
 
-        let active_session: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string("session.json").unwrap()).unwrap();
+        let raw_s1 = std::fs::read_to_string("session.json").unwrap();
+        assert!(zalo_rust::session_vault::is_vault_envelope(&raw_s1));
+        let active_session =
+            zalo_rust::session_vault::read_session_value(std::path::Path::new("session.json"))
+                .unwrap();
         assert_eq!(active_session["login"]["uin"], "111000111");
         assert!(!std::path::Path::new("threads_cache.json").exists());
         assert!(!std::path::Path::new("zalo_history.db").exists());
@@ -525,8 +528,11 @@ fn qa_multi_account_snapshot_list_switch_and_delete_lifecycle() {
         // Chuyển ngược lại sang tài khoản 2 để xác nhận dữ liệu cả hai bên vẫn cô lập toàn vẹn
         switch_to_account("111000111", "222000222").unwrap();
         assert_eq!(zalo_rust::account_manager::active_uin(), "222000222");
-        let active_session_2: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string("session.json").unwrap()).unwrap();
+        let raw_s2 = std::fs::read_to_string("session.json").unwrap();
+        assert!(zalo_rust::session_vault::is_vault_envelope(&raw_s2));
+        let active_session_2 =
+            zalo_rust::session_vault::read_session_value(std::path::Path::new("session.json"))
+                .unwrap();
         assert_eq!(active_session_2["login"]["uin"], "222000222");
         assert_eq!(
             std::fs::read("accounts/222000222_history.db").unwrap(),

@@ -6,7 +6,7 @@
 //! copy keep working.
 
 use eframe::egui;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, OnceLock};
 
 use egui::epaint::{Galley, Shape, TextShape};
@@ -18,6 +18,7 @@ const PACK_MAGIC: &[u8] = b"TWEMOJI1";
 const VS16: char = '\u{fe0f}';
 /// Image side relative to the font row height; about 1.15 em for the bundled fonts.
 const IMAGE_SCALE: f32 = 0.92;
+const MAX_EMOJI_TEXTURES: usize = 192;
 
 struct EmojiIndex {
     images: HashMap<&'static str, &'static [u8]>,
@@ -198,6 +199,7 @@ fn image_rect(galley: &Galley, origin: Pos2, placement: &Placement) -> Option<Re
 pub(super) struct ColorEmoji {
     /// `None` marks an image that failed to decode, so it is not retried every frame.
     textures: HashMap<&'static str, Option<TextureHandle>>,
+    texture_order: VecDeque<&'static str>,
 }
 
 impl ColorEmoji {
@@ -272,21 +274,38 @@ impl ColorEmoji {
         index: &EmojiIndex,
         key: &'static str,
     ) -> Option<TextureId> {
+        if self.textures.contains_key(key) {
+            self.texture_order.retain(|&k| k != key);
+            self.texture_order.push_back(key);
+            return self
+                .textures
+                .get(key)
+                .and_then(Option::as_ref)
+                .map(TextureHandle::id);
+        }
+        let loaded = (|| {
+            let png = index.images.get(key)?;
+            let rgba = image::load_from_memory(png).ok()?.into_rgba8();
+            let (w, h) = rgba.dimensions();
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [w as usize, h as usize],
+                rgba.as_raw(),
+            );
+            let options =
+                TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+            Some(ctx.load_texture(format!("twemoji_{key}"), img, options))
+        })();
+        self.textures.insert(key, loaded);
+        self.texture_order.push_back(key);
+        while self.textures.len() > MAX_EMOJI_TEXTURES {
+            let Some(oldest) = self.texture_order.pop_front() else {
+                break;
+            };
+            self.textures.remove(oldest);
+        }
         self.textures
-            .entry(key)
-            .or_insert_with(|| {
-                let png = index.images.get(key)?;
-                let rgba = image::load_from_memory(png).ok()?.into_rgba8();
-                let (w, h) = rgba.dimensions();
-                let img = egui::ColorImage::from_rgba_unmultiplied(
-                    [w as usize, h as usize],
-                    rgba.as_raw(),
-                );
-                let options =
-                    TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
-                Some(ctx.load_texture(format!("twemoji_{key}"), img, options))
-            })
-            .as_ref()
+            .get(key)
+            .and_then(Option::as_ref)
             .map(TextureHandle::id)
     }
 }

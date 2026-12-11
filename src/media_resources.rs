@@ -364,6 +364,14 @@ impl ResourceLru {
     ) -> Vec<String> {
         self.insert_with_policy(key, bytes, protected, true)
     }
+    /// Evict oldest entries not in `protected` until `used <= target_budget`.
+    pub fn shrink_to_budget(
+        &mut self,
+        target_budget: u64,
+        protected: &std::collections::HashSet<String>,
+    ) -> Vec<String> {
+        self.evict_until(target_budget, None, protected)
+    }
     fn insert_with_policy(
         &mut self,
         key: String,
@@ -375,12 +383,25 @@ impl ResourceLru {
         self.used = self.used.saturating_add(bytes);
         self.sizes.insert(key.clone(), bytes);
         self.order.push_back(key.clone());
+        let keep = if protect_self {
+            Some(key.as_str())
+        } else {
+            None
+        };
+        self.evict_until(self.budget, keep, protected)
+    }
+    fn evict_until(
+        &mut self,
+        target_budget: u64,
+        protect_key: Option<&str>,
+        protected: &std::collections::HashSet<String>,
+    ) -> Vec<String> {
         let mut evicted = Vec::new();
-        while self.used > self.budget {
+        while self.used > target_budget {
             let victim_idx = self
                 .order
                 .iter()
-                .position(|k| (!protect_self || k != &key) && !protected.contains(k));
+                .position(|k| protect_key != Some(k.as_str()) && !protected.contains(k));
             let Some(idx) = victim_idx else {
                 break;
             };
@@ -392,6 +413,10 @@ impl ResourceLru {
             } else {
                 break;
             }
+        }
+        if self.sizes.capacity() > 64 && self.sizes.capacity() > self.sizes.len() * 4 {
+            self.sizes.shrink_to_fit();
+            self.order.shrink_to_fit();
         }
         evicted
     }

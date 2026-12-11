@@ -94,7 +94,7 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 수천만 명의 사용자를 위한 메신저 플랫폼을 구축한 **VNG Corporation** 및 **Zalo** 개발팀에 깊이 감사드립니다.
 
 - **독자 구현 및 상표권 안내:** 모든 코드는 정적 프로토콜 분석을 바탕으로 Rust로 처음부터 독자 작성되었으며, 릴리스에 Zalo 원본 바이너리를 포함하지 않습니다. `Zalo` 명칭은 호환 대상 설명 목적으로만 사용됩니다.
-- **제3자 자산 및 72시간 내 조치 약속:** 연구 참조용 `web-bundle/` 및 테스트용 `src/assets/ami_fat_cat/` 자산은 권리자의 요청 시 즉시 삭제되며, VNG/Zalo 또는 권리자의 모든 정당한 요청(**GitHub Issues** 또는 이메일)에 **72시간 이내 응답 및 조치**합니다.
+- **제3자 자산 및 72시간 내 조치 약속:** 테스트용 `src/assets/ami_fat_cat/` 자산은 권리자의 요청 시 즉시 삭제되며(기존 `web-bundle/` 디렉터리는 저장소에서 완전히 제거됨), VNG/Zalo 또는 권리자의 모든 정당한 요청(**GitHub Issues** 또는 이메일)에 **72시간 이내 응답 및 조치**합니다.
 
 ## 📜 라이선스
 

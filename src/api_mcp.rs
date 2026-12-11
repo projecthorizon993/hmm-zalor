@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -97,33 +98,135 @@ pub fn match_autoreply_rule(
     None
 }
 
-fn resolve_db_for_uin(uin: &str, configured_db: &str) -> Option<String> {
-    if !configured_db.is_empty() {
-        Some(configured_db.to_string())
-    } else {
-        (!uin.is_empty()).then(|| store::db_path_for_account(uin))
+async fn session_account(session: &Arc<Mutex<Session>>) -> String {
+    session
+        .lock()
+        .await
+        .login
+        .as_ref()
+        .map(|login| login.uin.clone())
+        .unwrap_or_default()
+}
+
+const PROFILE_ACCESS_ERROR: &str = "Hồ sơ dữ liệu thuộc tài khoản khác hoặc chưa đăng nhập";
+const PROFILE_ACCESS_RPC_CODE: i64 = -32000;
+
+#[derive(Debug)]
+struct ProfileAccessDenied;
+
+impl std::fmt::Display for ProfileAccessDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(PROFILE_ACCESS_ERROR)
     }
 }
 
-async fn resolve_session_context(
-    session: &Arc<Mutex<Session>>,
-    configured_db: &str,
-) -> (String, Option<String>) {
-    let uin = {
-        let s = session.lock().await;
-        s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default()
-    };
-    let db = resolve_db_for_uin(&uin, configured_db);
-    (uin, db)
+impl std::error::Error for ProfileAccessDenied {}
+
+fn check_configured_history_owner(conn: &Connection, uin: &str) -> Result<()> {
+    let has_owner_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'profile_owner')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_owner_table {
+        let owner: Option<String> = conn
+            .query_row(
+                "SELECT account_id FROM profile_owner WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if owner
+            .as_deref()
+            .is_some_and(|owner| uin.is_empty() || owner != uin)
+        {
+            return Err(ProfileAccessDenied.into());
+        }
+    }
+    Ok(())
 }
 
-fn load_account_threads(uin: &str, db_path: &str, max_msgs: usize) -> Vec<chat::Thread> {
+#[derive(Clone, Copy)]
+enum HistoryAccess {
+    ReadMessages,
+    ReadScheduled,
+    WriteMessages,
+    WriteScheduled,
+}
+
+async fn with_history<T: Send + 'static>(
+    uin: String,
+    configured_db: &str,
+    access: HistoryAccess,
+    operation: impl FnOnce(&mut MessageStore, &str) -> Result<T> + Send + 'static,
+) -> Result<Option<T>> {
+    if configured_db.is_empty() && uin.is_empty() {
+        return Ok(None);
+    }
+    let configured_db = configured_db.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let configured = !configured_db.is_empty();
+        let path = if configured {
+            configured_db
+        } else {
+            store::db_path_for_account(&uin)
+        };
+        let mut store = MessageStore::open_no_migrate_checked(&path, |conn| {
+            if configured {
+                let tx = conn.unchecked_transaction()?;
+                check_configured_history_owner(&tx, &uin)?;
+                tx.commit()?;
+            }
+            Ok(())
+        })?;
+        if matches!(
+            access,
+            HistoryAccess::ReadMessages | HistoryAccess::WriteMessages
+        ) {
+            store.ensure_schema()?;
+        }
+        // The owned connection rolls back on error before it leaves this closure.
+        store.conn.execute_batch(match access {
+            HistoryAccess::WriteMessages | HistoryAccess::WriteScheduled => "BEGIN IMMEDIATE",
+            HistoryAccess::ReadMessages | HistoryAccess::ReadScheduled => "BEGIN DEFERRED",
+        })?;
+        // Bind the authorization decision to the same SQLite snapshot as the operation.
+        if configured {
+            check_configured_history_owner(&store.conn, &uin)?;
+        }
+        if matches!(access, HistoryAccess::WriteScheduled) {
+            scheduler::init_scheduler_schema(&store.conn)?;
+        }
+        let result = operation(&mut store, &uin)?;
+        store.conn.execute_batch("COMMIT")?;
+        Ok(Some(result))
+    })
+    .await?
+}
+
+fn history_api_error(error: anyhow::Error, operation_status: u16) -> (u16, Value) {
+    if error.is::<ProfileAccessDenied>() {
+        (403, json!({ "error": PROFILE_ACCESS_ERROR }))
+    } else {
+        (operation_status, json!({ "error": error.to_string() }))
+    }
+}
+
+fn history_rpc_denial(id: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": PROFILE_ACCESS_RPC_CODE, "message": PROFILE_ACCESS_ERROR }
+    })
+}
+
+fn load_account_threads(uin: &str, store: &MessageStore, max_msgs: usize) -> Vec<chat::Thread> {
     let mut threads = if !uin.is_empty() {
         chat::load_threads_cache_for(uin)
     } else {
         chat::load_threads_cache()
     };
-    store::load_history_into_threads(db_path, &mut threads, max_msgs);
+    let _ = store.hydrate_threads(&mut threads, max_msgs);
     threads
 }
 
@@ -203,25 +306,36 @@ pub async fn handle_mcp_request_bound(
         "resources/read" => {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
             let content = match uri {
-                "zalo://threads" => {
-                    let (uin, effective_db) = resolve_session_context(session, db_path).await;
-                    match effective_db {
-                        Some(ref db) => {
-                            let threads = load_account_threads(&uin, db, 20);
-                            serde_json::to_string_pretty(&threads).unwrap_or_else(|_| "[]".into())
+                "zalo://threads" | "zalo://scheduled" => {
+                    let threads = uri == "zalo://threads";
+                    let access = if threads {
+                        HistoryAccess::ReadMessages
+                    } else {
+                        HistoryAccess::ReadScheduled
+                    };
+                    match with_history(
+                        session_account(session).await,
+                        db_path,
+                        access,
+                        move |store, uin| {
+                            if threads {
+                                Ok(serde_json::to_string_pretty(&load_account_threads(
+                                    uin, store, 20,
+                                ))?)
+                            } else {
+                                let scheduled =
+                                    scheduler::list_pending_scheduled_on(&store.conn, None)?;
+                                Ok(serde_json::to_string_pretty(&scheduled)?)
+                            }
+                        },
+                    )
+                    .await
+                    {
+                        Err(error) if error.is::<ProfileAccessDenied>() => {
+                            return Some(history_rpc_denial(req_id));
                         }
-                        None => "[]".into(),
-                    }
-                }
-                "zalo://scheduled" => {
-                    let (_, effective_db) = resolve_session_context(session, db_path).await;
-                    match effective_db {
-                        Some(ref db) => {
-                            let list =
-                                scheduler::list_pending_scheduled(db, None).unwrap_or_default();
-                            serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
-                        }
-                        None => "[]".into(),
+                        Ok(Some(content)) => content,
+                        _ => "[]".into(),
                     }
                 }
                 "zalo://autoreply" => {
@@ -399,13 +513,19 @@ pub async fn handle_mcp_request_bound(
         })),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let (is_err, payload) = execute_tool_call(session, name, &args, db_path, bound).await;
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let (status, payload) = execute_tool_call(session, name, &args, db_path, bound).await;
+            if status == 403 {
+                return Some(history_rpc_denial(req_id));
+            }
             Some(json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "isError": is_err,
+                    "isError": status != 200,
                     "content": [{
                         "type": "text",
                         "text": serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
@@ -429,14 +549,14 @@ pub async fn handle_mcp_request_bound(
 pub type BoundThread = Option<String>;
 
 /// Reject a tool call that targets a thread outside the bound scope.
-fn check_thread_bound(bound: &BoundThread, tool: &str, got: Option<&str>) -> Option<(bool, Value)> {
+fn check_thread_bound(bound: &BoundThread, tool: &str, got: Option<&str>) -> Option<(u16, Value)> {
     match (bound, got) {
         (Some(want), Some(got)) if got != want => Some((
-            true,
+            400,
             json!({ "error": format!("wrong_thread: tool '{tool}' locked to thread '{want}'") }),
         )),
         (Some(want), None) => Some((
-            true,
+            400,
             json!({ "error": format!("wrong_thread: tool '{tool}' requires thread '{want}'") }),
         )),
         _ => None,
@@ -449,7 +569,7 @@ async fn execute_tool_call(
     args: &Value,
     db_path: &str,
     bound: &BoundThread,
-) -> (bool, Value) {
+) -> (u16, Value) {
     match name {
         "zalo_status" => {
             let (logged_in, uin, display_name) = {
@@ -463,22 +583,26 @@ async fn execute_tool_call(
                     .unwrap_or_default();
                 (logged_in, uin, display_name)
             };
-            let effective_db = resolve_db_for_uin(&uin, db_path);
-            let (thread_count, scheduled_count) = match effective_db.as_deref() {
-                Some(db) => {
-                    let tc = MessageStore::open(db)
-                        .and_then(|st| st.all_threads())
-                        .map(|v| v.len())
-                        .unwrap_or(0);
-                    let sc = scheduler::list_pending_scheduled(db, None)
-                        .map(|v| v.len())
-                        .unwrap_or(0);
-                    (tc, sc)
+            let counts = with_history(
+                uin.clone(),
+                db_path,
+                HistoryAccess::ReadMessages,
+                |store, _| {
+                    let threads = store.all_threads().map_or(0, |v| v.len());
+                    let scheduled = scheduler::list_pending_scheduled_on(&store.conn, None)
+                        .map_or(0, |v| v.len());
+                    Ok((threads, scheduled))
+                },
+            )
+            .await;
+            let (thread_count, scheduled_count) = match counts {
+                Err(error) if error.is::<ProfileAccessDenied>() => {
+                    return history_api_error(error, 400)
                 }
-                None => (0, 0),
+                _ => counts.ok().flatten().unwrap_or_default(),
             };
             (
-                false,
+                200,
                 json!({
                     "ok": true,
                     "app": "ctdozlite",
@@ -497,11 +621,19 @@ async fn execute_tool_call(
                 .and_then(Value::as_u64)
                 .unwrap_or(50)
                 .min(500) as usize;
-            let (uin, effective_db) = resolve_session_context(session, db_path).await;
-            let Some(effective_db) = effective_db else {
-                return (false, json!({ "threads": [] }));
+            let result = with_history(
+                session_account(session).await,
+                db_path,
+                HistoryAccess::ReadMessages,
+                |store, uin| Ok(load_account_threads(uin, store, 5)),
+            )
+            .await;
+            let threads = match result {
+                Err(error) if error.is::<ProfileAccessDenied>() => {
+                    return history_api_error(error, 400)
+                }
+                _ => result.ok().flatten().unwrap_or_default(),
             };
-            let threads = load_account_threads(&uin, &effective_db, 5);
             let items: Vec<Value> = threads
                 .into_iter()
                 .take(limit)
@@ -516,51 +648,68 @@ async fn execute_tool_call(
                     })
                 })
                 .collect();
-            (false, json!({ "threads": items }))
+            (200, json!({ "threads": items }))
         }
         "zalo_get_messages" => {
             if let Some(reject) = check_thread_bound(bound, "zalo_get_messages", args.get("thread_id").and_then(Value::as_str)) {
                 return reject;
             }
             let Some(tid) = args.get("thread_id").and_then(Value::as_str) else {
-                return (true, json!({ "error": "Missing required argument: thread_id" }));
+                return (
+                    400,
+                    json!({ "error": "Missing required argument: thread_id" }),
+                );
             };
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
                 .unwrap_or(50)
                 .min(500) as usize;
-            let (_, effective_db) = resolve_session_context(session, db_path).await;
-            let Some(effective_db) = effective_db else {
-                return (false, json!({ "thread_id": tid, "messages": [] }));
-            };
-            match MessageStore::open(&effective_db).and_then(|st| st.messages_for(tid, limit)) {
-                Ok(msgs) => (false, json!({ "thread_id": tid, "messages": msgs })),
-                Err(e) => (true, json!({ "error": e.to_string() })),
+            let thread_id = tid.to_owned();
+            match with_history(
+                session_account(session).await,
+                db_path,
+                HistoryAccess::ReadMessages,
+                move |store, _| store.messages_for(&thread_id, limit),
+            )
+            .await
+            {
+                Ok(msgs) => (
+                    200,
+                    json!({ "thread_id": tid, "messages": msgs.unwrap_or_default() }),
+                ),
+                Err(error) => history_api_error(error, 400),
             }
         }
         "zalo_search_messages" => {
             if bound.is_some() {
                 return (
-                    true,
+                    400,
                     json!({ "error": "wrong_thread: global search disabled in bound mode (run unbound --mcp)" }),
                 );
             }
             let Some(q) = args.get("query").and_then(Value::as_str) else {
-                return (true, json!({ "error": "Missing required argument: query" }));
+                return (400, json!({ "error": "Missing required argument: query" }));
             };
             let limit = args
                 .get("limit")
                 .and_then(Value::as_u64)
                 .unwrap_or(50)
                 .min(200) as usize;
-            let (_, effective_db) = resolve_session_context(session, db_path).await;
-            let Some(effective_db) = effective_db else {
-                return (false, json!({ "query": q, "results": [] }));
-            };
-            match MessageStore::open(&effective_db).and_then(|st| st.search_messages(q, limit)) {
-                Ok(hits) => (false, json!({ "query": q, "results": hits })),
-                Err(e) => (true, json!({ "error": e.to_string() })),
+            let query = q.to_owned();
+            match with_history(
+                session_account(session).await,
+                db_path,
+                HistoryAccess::ReadMessages,
+                move |store, _| store.search_messages(&query, limit),
+            )
+            .await
+            {
+                Ok(hits) => (
+                    200,
+                    json!({ "query": q, "results": hits.unwrap_or_default() }),
+                ),
+                Err(error) => history_api_error(error, 400),
             }
         }
         "zalo_send_message" => {
@@ -568,10 +717,10 @@ async fn execute_tool_call(
                 return reject;
             }
             let Some(to_id) = args.get("to_id").and_then(Value::as_str) else {
-                return (true, json!({ "error": "Missing required argument: to_id" }));
+                return (400, json!({ "error": "Missing required argument: to_id" }));
             };
             let Some(text) = args.get("text").and_then(Value::as_str) else {
-                return (true, json!({ "error": "Missing required argument: text" }));
+                return (400, json!({ "error": "Missing required argument: text" }));
             };
             let is_group = args.get("is_group").and_then(Value::as_bool).unwrap_or(false);
             let final_text = if let Some(bus) = crate::plugins::bus().cloned() {
@@ -603,8 +752,8 @@ async fn execute_tool_call(
                 chat::send_message(&s, to_id, &final_text).await
             };
             match res {
-                Ok(resp) => (false, json!({ "ok": true, "to_id": to_id, "response": resp })),
-                Err(e) => (true, json!({ "error": e.to_string() })),
+                Ok(resp) => (200, json!({ "ok": true, "to_id": to_id, "response": resp })),
+                Err(e) => (400, json!({ "error": e.to_string() })),
             }
         }
         "zalo_schedule_message" => {
@@ -612,13 +761,13 @@ async fn execute_tool_call(
                 return reject;
             }
             let Some(to_id) = args.get("to_id").and_then(Value::as_str) else {
-                return (true, json!({ "error": "Missing required argument: to_id" }));
+                return (400, json!({ "error": "Missing required argument: to_id" }));
             };
             let Some(text) = args.get("text").and_then(Value::as_str) else {
-                return (true, json!({ "error": "Missing required argument: text" }));
+                return (400, json!({ "error": "Missing required argument: text" }));
             };
             let Some(when) = args.get("when").and_then(Value::as_str) else {
-                return (true, json!({ "error": "Missing required argument: when" }));
+                return (400, json!({ "error": "Missing required argument: when" }));
             };
             let thread_name = args
                 .get("thread_name")
@@ -630,56 +779,91 @@ async fn execute_tool_call(
                 Ok(ts) if ts > now_ts => ts,
                 _ => match scheduler::parse_custom_schedule_input(when, now_ts) {
                     Ok(ts) => ts,
-                    Err(e) => return (true, json!({ "error": e })),
+                    Err(e) => return (400, json!({ "error": e })),
                 },
             };
-            let (_, effective_db) = resolve_session_context(session, db_path).await;
-            let Some(effective_db) = effective_db else {
-                return (true, json!({ "error": "Chưa đăng nhập phiên Zalo" }));
-            };
-            match scheduler::schedule_message(
-                &effective_db,
-                to_id,
-                thread_name,
-                is_group,
-                text,
-                deliver_at,
-                now_ts,
-            ) {
-                Ok(item) => (false, json!({ "ok": true, "scheduled": item })),
-                Err(e) => (true, json!({ "error": e.to_string() })),
+            let uin = session_account(session).await;
+            if uin.is_empty() && db_path.is_empty() {
+                return (400, json!({ "error": "Chưa đăng nhập phiên Zalo" }));
+            }
+            if let Err(error) =
+                scheduler::validate_scheduled_message(to_id, text, deliver_at, now_ts)
+            {
+                return history_api_error(error, 400);
+            }
+            let (to_id, thread_name, text) =
+                (to_id.to_owned(), thread_name.to_owned(), text.to_owned());
+            match with_history(
+                uin,
+                db_path,
+                HistoryAccess::WriteScheduled,
+                move |store, _| {
+                    scheduler::insert_scheduled_message(
+                        &store.conn,
+                        &to_id,
+                        &thread_name,
+                        is_group,
+                        &text,
+                        deliver_at,
+                        now_ts,
+                    )
+                },
+            )
+            .await
+            {
+                Ok(Some(item)) => (200, json!({ "ok": true, "scheduled": item })),
+                Ok(None) => (400, json!({ "error": "Chưa đăng nhập phiên Zalo" })),
+                Err(error) => history_api_error(error, 400),
             }
         }
         "zalo_privacy" => {
             let Some(tid) = args.get("thread_id").and_then(Value::as_str) else {
-                return (true, json!({ "error": "Missing required argument: thread_id" }));
+                return (
+                    400,
+                    json!({ "error": "Missing required argument: thread_id" }),
+                );
             };
             if let Some(reject) = check_thread_bound(bound, "zalo_privacy", Some(tid)) {
                 return reject;
             }
-            let action = args.get("action").and_then(Value::as_str).unwrap_or("status");
-            let (_, effective_db) = resolve_session_context(session, db_path).await;
-            let Some(effective_db) = effective_db else {
-                return (true, json!({ "error": "Chưa đăng nhập phiên Zalo" }));
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("status");
+            let thread_id = tid.to_owned();
+            let setting = match action {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
             };
-            match crate::store::MessageStore::open(&effective_db) {
-                Ok(mut st) => match action {
-                    "on" | "off" => {
-                        let val = if action == "on" { "true" } else { "false" };
-                        match st.thread_kv_set(tid, crate::thread_script::PRIVACY_KEY, val) {
-                            Ok(()) => {
-                                let _ = st.push_script_log(tid, "privacy", "info", &format!("MCP set llm_read_attachments={val}"));
-                                (false, json!({ "thread_id": tid, "llm_read_attachments": action == "on" }))
-                            }
-                            Err(e) => (true, json!({ "error": e.to_string() })),
-                        }
-                    }
-                    _ => {
-                        let on = crate::thread_script::privacy_allowed(&st, tid);
-                        (false, json!({ "thread_id": tid, "llm_read_attachments": on }))
-                    }
+            match with_history(
+                session_account(session).await,
+                db_path,
+                if setting.is_some() {
+                    HistoryAccess::WriteMessages
+                } else {
+                    HistoryAccess::ReadMessages
                 },
-                Err(e) => (true, json!({ "error": e.to_string() })),
+                move |store, _| match setting {
+                    Some(on) => {
+                        let val = if on { "true" } else { "false" };
+                        store.thread_kv_set(&thread_id, crate::thread_script::PRIVACY_KEY, val)?;
+                        let _ = store.push_script_log(
+                            &thread_id,
+                            "privacy",
+                            "info",
+                            &format!("MCP set llm_read_attachments={val}"),
+                        );
+                        Ok(on)
+                    }
+                    None => Ok(crate::thread_script::privacy_allowed(store, &thread_id)),
+                },
+            )
+            .await
+            {
+                Ok(Some(on)) => (200, json!({ "thread_id": tid, "llm_read_attachments": on })),
+                Ok(None) => (400, json!({ "error": "Chưa đăng nhập phiên Zalo" })),
+                Err(error) => history_api_error(error, 400),
             }
         }
         "zalo_configure_autoreply" => {
@@ -688,7 +872,7 @@ async fn execute_tool_call(
             // leaks another thread's automation surface.
             if bound.is_some() {
                 return (
-                    true,
+                    400,
                     json!({ "error": "wrong_thread: autoreply is global-only (run unbound --mcp)" }),
                 );
             }
@@ -698,11 +882,11 @@ async fn execute_tool_call(
                 .unwrap_or("list");
             let mut rules = load_autoreply_rules();
             match action {
-                "list" => (false, json!({ "rules": rules })),
+                "list" => (200, json!({ "rules": rules })),
                 "clear" => {
                     rules.clear();
                     let _ = save_autoreply_rules(&rules);
-                    (false, json!({ "ok": true, "rules": rules }))
+                    (200, json!({ "ok": true, "rules": rules }))
                 }
                 "add" => {
                     let kw = args
@@ -717,7 +901,7 @@ async fn execute_tool_call(
                         .trim();
                     if kw.is_empty() || reply.is_empty() {
                         return (
-                            true,
+                            400,
                             json!({ "error": "Cần cung cấp cả keyword và reply_text" }),
                         );
                     }
@@ -736,29 +920,32 @@ async fn execute_tool_call(
                     };
                     rules.push(rule);
                     if let Err(e) = save_autoreply_rules(&rules) {
-                        return (true, json!({ "error": e.to_string() }));
+                        return (400, json!({ "error": e.to_string() }));
                     }
-                    (false, json!({ "ok": true, "rules": rules }))
+                    (200, json!({ "ok": true, "rules": rules }))
                 }
-                _ => (true, json!({ "error": format!("Unsupported action: {action}") })),
+                _ => (
+                    400,
+                    json!({ "error": format!("Unsupported action: {action}") }),
+                ),
             }
         }
         "list_plugins" => {
             if bound.is_some() {
                 return (
-                    true,
+                    403,
                     json!({ "error": "wrong_thread: plugin tools are global-only (run unbound --mcp)" }),
                 );
             }
             let plugins = crate::plugins::bus()
                 .map(|b| b.snapshot())
                 .unwrap_or_default();
-            (false, json!({ "ok": true, "plugins": plugins }))
+            (200, json!({ "ok": true, "plugins": plugins }))
         }
         "toggle_plugin" => {
             if bound.is_some() {
                 return (
-                    true,
+                    403,
                     json!({ "error": "wrong_thread: plugin tools are global-only (run unbound --mcp)" }),
                 );
             }
@@ -767,30 +954,30 @@ async fn execute_tool_call(
                 .or_else(|| args.get("id"))
                 .and_then(Value::as_str)
             else {
-                return (true, json!({ "error": "Missing required argument: plugin_id" }));
+                return (400, json!({ "error": "Missing required argument: plugin_id" }));
             };
             let Some(enabled) = args.get("enabled").and_then(Value::as_bool) else {
-                return (true, json!({ "error": "Missing required boolean argument: enabled" }));
+                return (400, json!({ "error": "Missing required boolean argument: enabled" }));
             };
             let Some(bus) = crate::plugins::bus().cloned() else {
-                return (true, json!({ "error": "Plugin system not initialized" }));
+                return (500, json!({ "error": "Plugin system not initialized" }));
             };
             let pid = plugin_id.to_string();
             match tokio::task::spawn_blocking(move || bus.set_plugin_enabled(&pid, enabled)).await {
-                Ok(Ok(())) => (false, json!({ "ok": true, "id": plugin_id, "enabled": enabled })),
-                Ok(Err(e)) => (true, json!({ "error": e })),
-                Err(e) => (true, json!({ "error": format!("Plugin task failed: {e}") })),
+                Ok(Ok(())) => (200, json!({ "ok": true, "id": plugin_id, "enabled": enabled })),
+                Ok(Err(e)) => (400, json!({ "error": e })),
+                Err(e) => (500, json!({ "error": format!("Plugin task failed: {e}") })),
             }
         }
         "reload_plugins" => {
             if bound.is_some() {
                 return (
-                    true,
+                    403,
                     json!({ "error": "wrong_thread: plugin tools are global-only (run unbound --mcp)" }),
                 );
             }
             let Some(bus) = crate::plugins::bus().cloned() else {
-                return (true, json!({ "error": "Plugin system not initialized" }));
+                return (500, json!({ "error": "Plugin system not initialized" }));
             };
             match tokio::task::spawn_blocking(move || {
                 bus.reload_all();
@@ -798,14 +985,14 @@ async fn execute_tool_call(
             })
             .await
             {
-                Ok(plugins) => (false, json!({ "ok": true, "plugins": plugins })),
-                Err(e) => (true, json!({ "error": format!("Plugin reload failed: {e}") })),
+                Ok(plugins) => (200, json!({ "ok": true, "plugins": plugins })),
+                Err(e) => (500, json!({ "error": format!("Plugin reload failed: {e}") })),
             }
         }
         "plugin_logs" => {
             if bound.is_some() {
                 return (
-                    true,
+                    403,
                     json!({ "error": "wrong_thread: plugin tools are global-only (run unbound --mcp)" }),
                 );
             }
@@ -817,24 +1004,24 @@ async fn execute_tool_call(
             let logs = crate::plugins::bus()
                 .map(|b| b.recent_logs(limit))
                 .unwrap_or_default();
-            (false, json!({ "ok": true, "logs": logs }))
+            (200, json!({ "ok": true, "logs": logs }))
         }
         "call_plugin_route" => {
             if bound.is_some() {
                 return (
-                    true,
+                    403,
                     json!({ "error": "wrong_thread: plugin tools are global-only (run unbound --mcp)" }),
                 );
             }
             let Some(plugin_id) = args.get("plugin_id").and_then(Value::as_str) else {
-                return (true, json!({ "error": "Missing required argument: plugin_id" }));
+                return (400, json!({ "error": "Missing required argument: plugin_id" }));
             };
             let Some(route) = args.get("route").and_then(Value::as_str) else {
-                return (true, json!({ "error": "Missing required argument: route" }));
+                return (400, json!({ "error": "Missing required argument: route" }));
             };
             let body = args.get("body").and_then(Value::as_str).unwrap_or("");
             let Some(bus) = crate::plugins::bus().cloned() else {
-                return (true, json!({ "error": "Plugin system not initialized" }));
+                return (500, json!({ "error": "Plugin system not initialized" }));
             };
             let pid = plugin_id.to_string();
             let rt = route.to_string();
@@ -846,7 +1033,7 @@ async fn execute_tool_call(
                     let data = serde_json::from_str::<Value>(&resp_body)
                         .unwrap_or_else(|_| Value::String(resp_body.clone()));
                     (
-                        status >= 400,
+                        status,
                         json!({
                             "ok": status < 400,
                             "plugin_id": plugin_id,
@@ -857,11 +1044,11 @@ async fn execute_tool_call(
                         }),
                     )
                 }
-                Ok(Err(e)) => (true, json!({ "error": e })),
-                Err(e) => (true, json!({ "error": format!("Plugin route task failed: {e}") })),
+                Ok(Err(e)) => (400, json!({ "error": e })),
+                Err(e) => (500, json!({ "error": format!("Plugin route task failed: {e}") })),
             }
         }
-        _ => (true, json!({ "error": format!("Unknown tool: {name}") })),
+        _ => (400, json!({ "error": format!("Unknown tool: {name}") })),
     }
 }
 
@@ -932,23 +1119,21 @@ pub async fn handle_rest_request(
 
     match (method, path) {
         ("GET", "/api/v1/status") | ("GET", "/health") => {
-            let (_, val) = execute_tool_call(session, "zalo_status", &json!({}), db_path, &None).await;
-            (200, val)
+            execute_tool_call(session, "zalo_status", &json!({}), db_path, &None).await
         }
         ("GET", "/api/v1/threads") => {
             let limit = query_params
                 .get("limit")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(100);
-            let (_, val) = execute_tool_call(
+            execute_tool_call(
                 session,
                 "zalo_list_threads",
                 &json!({ "limit": limit }),
                 db_path,
                 &None,
             )
-            .await;
-            (200, val)
+            .await
         }
         ("GET", p) if p.starts_with("/api/v1/threads/") && p.ends_with("/messages") => {
             let tid = p
@@ -959,15 +1144,14 @@ pub async fn handle_rest_request(
                 .get("limit")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(100);
-            let (err, val) = execute_tool_call(
+            execute_tool_call(
                 session,
                 "zalo_get_messages",
                 &json!({ "thread_id": tid, "limit": limit }),
                 db_path,
                 &None,
             )
-            .await;
-            (if err { 400 } else { 200 }, val)
+            .await
         }
         ("GET", "/api/v1/search") => {
             let q = query_params.get("q").cloned().unwrap_or_default();
@@ -975,21 +1159,18 @@ pub async fn handle_rest_request(
                 .get("limit")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(50);
-            let (err, val) = execute_tool_call(
+            execute_tool_call(
                 session,
                 "zalo_search_messages",
                 &json!({ "query": q, "limit": limit }),
                 db_path,
                 &None,
             )
-            .await;
-            (if err { 400 } else { 200 }, val)
+            .await
         }
         ("POST", "/api/v1/messages/send") => {
             let payload: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
-            let (err, val) =
-                execute_tool_call(session, "zalo_send_message", &payload, db_path, &None).await;
-            (if err { 400 } else { 200 }, val)
+            execute_tool_call(session, "zalo_send_message", &payload, db_path, &None).await
         }
         ("POST", "/api/v1/messages/schedule") => {
             let payload: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
@@ -999,19 +1180,31 @@ pub async fn handle_rest_request(
                     normalized["when"] = json!(ts.to_string());
                 }
             }
-            let (err, val) =
-                execute_tool_call(session, "zalo_schedule_message", &normalized, db_path, &None).await;
-            (if err { 400 } else { 200 }, val)
+            execute_tool_call(
+                session,
+                "zalo_schedule_message",
+                &normalized,
+                db_path,
+                &None,
+            )
+            .await
         }
         ("GET", "/api/v1/scheduled") => {
-            let tid = query_params.get("thread_id").map(String::as_str);
-            let (_, effective_db) = resolve_session_context(session, db_path).await;
-            let Some(effective_db) = effective_db else {
-                return (200, json!({ "ok": true, "scheduled": [] }));
-            };
-            match scheduler::list_pending_scheduled(&effective_db, tid) {
-                Ok(list) => (200, json!({ "ok": true, "scheduled": list })),
-                Err(e) => (500, json!({ "ok": false, "error": e.to_string() })),
+            let tid = query_params.get("thread_id").cloned();
+            match with_history(
+                session_account(session).await,
+                db_path,
+                HistoryAccess::ReadScheduled,
+                move |store, _| scheduler::list_pending_scheduled_on(&store.conn, tid.as_deref()),
+            )
+            .await
+            {
+                Ok(list) => (
+                    200,
+                    json!({ "ok": true, "scheduled": list.unwrap_or_default() }),
+                ),
+                Err(error) if error.is::<ProfileAccessDenied>() => history_api_error(error, 500),
+                Err(error) => (500, json!({ "ok": false, "error": error.to_string() })),
             }
         }
         ("DELETE", p) if p.starts_with("/api/v1/scheduled/") => {
@@ -1019,13 +1212,21 @@ pub async fn handle_rest_request(
             let Ok(id) = id_str.parse::<i64>() else {
                 return (400, json!({ "ok": false, "error": "Invalid scheduled id" }));
             };
-            let (_, effective_db) = resolve_session_context(session, db_path).await;
-            let Some(effective_db) = effective_db else {
-                return (400, json!({ "ok": false, "error": "Chưa đăng nhập phiên Zalo" }));
-            };
-            match scheduler::cancel_scheduled_message(&effective_db, id) {
-                Ok(cancelled) => (200, json!({ "ok": true, "cancelled": cancelled })),
-                Err(e) => (500, json!({ "ok": false, "error": e.to_string() })),
+            match with_history(
+                session_account(session).await,
+                db_path,
+                HistoryAccess::WriteScheduled,
+                move |store, _| scheduler::cancel_scheduled_message_on(&store.conn, id),
+            )
+            .await
+            {
+                Ok(Some(cancelled)) => (200, json!({ "ok": true, "cancelled": cancelled })),
+                Ok(None) => (
+                    400,
+                    json!({ "ok": false, "error": "Chưa đăng nhập phiên Zalo" }),
+                ),
+                Err(error) if error.is::<ProfileAccessDenied>() => history_api_error(error, 500),
+                Err(error) => (500, json!({ "ok": false, "error": error.to_string() })),
             }
         }
         ("GET", "/api/v1/autoreply") => (200, json!({ "ok": true, "rules": load_autoreply_rules() })),
@@ -1041,19 +1242,34 @@ pub async fn handle_rest_request(
                     Err(e) => (500, json!({ "ok": false, "error": e.to_string() })),
                 }
             } else {
-                let (err, val) =
-                    execute_tool_call(session, "zalo_configure_autoreply", &payload, db_path, &None).await;
-                (if err { 400 } else { 200 }, val)
+                execute_tool_call(
+                    session,
+                    "zalo_configure_autoreply",
+                    &payload,
+                    db_path,
+                    &None,
+                )
+                .await
             }
         }
         ("GET", "/api/v1/export") => {
-            let (uin, effective_db) = resolve_session_context(session, db_path).await;
-            let (threads, scheduled) = match effective_db {
-                Some(ref db) => (
-                    load_account_threads(&uin, db, 1000),
-                    scheduler::list_pending_scheduled(db, None).unwrap_or_default(),
-                ),
-                None => (Vec::new(), Vec::new()),
+            let result = with_history(
+                session_account(session).await,
+                db_path,
+                HistoryAccess::ReadMessages,
+                |store, uin| {
+                    Ok((
+                        load_account_threads(uin, store, 1000),
+                        scheduler::list_pending_scheduled_on(&store.conn, None).unwrap_or_default(),
+                    ))
+                },
+            )
+            .await;
+            let (threads, scheduled) = match result {
+                Err(error) if error.is::<ProfileAccessDenied>() => {
+                    return history_api_error(error, 500)
+                }
+                _ => result.ok().flatten().unwrap_or_default(),
             };
             let autoreply = load_autoreply_rules();
             (
@@ -1204,6 +1420,7 @@ pub async fn handle_rest_request(
         }
         ("POST", "/api/v1/mcp") => match serde_json::from_str::<Value>(body) {
             Ok(req) => match handle_mcp_request(session, &req, db_path).await {
+                Some(resp) if resp["error"]["code"] == PROFILE_ACCESS_RPC_CODE => (403, resp),
                 Some(resp) => (200, resp),
                 None => (202, json!({ "ok": true })),
             },

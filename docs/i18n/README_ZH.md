@@ -94,7 +94,7 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 衷心感谢 **VNG Corporation** 与 **Zalo** 团队打造了服务数千万用户的优秀即时通讯平台。
 
 - **独立重写与商标声明：** 所有代码均基于公开协议学习，使用 Rust 从零独立实现，发布包中不含任何 Zalo 专有二进制文件。`Zalo` 名称仅作协议兼容性的描述性说明。
-- **第三方素材与 72 小时处理承诺：** 协议研究参考目录 `web-bundle/` 与测试贴纸 `src/assets/ami_fat_cat/` 归原权利人所有，如有要求将立即移除；收到 VNG/Zalo 或权利人通过 **GitHub Issues** 或维护者邮箱提出的合法请求后，承诺在 **72 小时内响应并执行**。
+- **第三方素材与 72 小时处理承诺：** 测试贴纸 `src/assets/ami_fat_cat/` 归原权利人所有，如有要求将立即移除（旧版 `web-bundle/` 目录已从仓库彻底删除）；收到 VNG/Zalo 或权利人通过 **GitHub Issues** 或维护者邮箱提出的合法请求后，承诺在 **72 小时内响应并执行**。
 
 ## 📜 开源许可证
 

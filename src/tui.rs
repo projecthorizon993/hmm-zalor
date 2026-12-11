@@ -763,7 +763,8 @@ impl<'a> TuiApp<'a> {
         }
         if let Some(t) = self.threads.get(self.selected_thread) {
             for (i, m) in t.messages.iter().enumerate() {
-                let hay = format!("{} {}", m.sender, m.text).to_lowercase();
+                let rendered = format_tui_message_body(m);
+                let hay = format!("{} {}", m.sender, rendered).to_lowercase();
                 if hay.contains(&q) {
                     self.find_hits.push(i);
                 }
@@ -2063,7 +2064,7 @@ impl<'a> TuiApp<'a> {
             .threads
             .get(self.selected_thread)
             .and_then(|t| t.messages.get(mi))
-            .and_then(|m| m.link_url.clone().or_else(|| m.link_src.clone()));
+            .and_then(tui_openable_url);
         match url {
             Some(u) if !u.is_empty() => {
                 open_external_url(&u);
@@ -3926,6 +3927,71 @@ fn attachment_lines(m: &crate::chat::ChatMessage) -> Vec<(String, Option<String>
     v
 }
 
+/// Resolve the external URL opened when pressing `o` on `m` in the TUI.
+///
+/// Recalled, deleted, and vanished tombstones never expose location or link URLs.
+pub fn tui_openable_url(m: &chat::ChatMessage) -> Option<String> {
+    if chat::is_location_tombstone_text(&m.text) {
+        return None;
+    }
+    m.resolved_location()
+        .map(|loc| crate::location::google_maps_url(loc.lat, loc.lon))
+        .or_else(|| m.link_url.clone())
+        .or_else(|| m.link_src.clone())
+        .filter(|u| !u.is_empty())
+}
+
+/// Format the visible TUI body for a chat message, shared by `build_chat_lines`
+/// and `recompute_find_hits` so in-chat find only matches rendered text.
+///
+/// Original location message text is preserved unless it already appears verbatim in the badge.
+pub fn format_tui_message_body(m: &chat::ChatMessage) -> String {
+    let mut body = if m.sticker_id.unwrap_or(0) > 0 {
+        format!("[Nhãn dán #{}]", m.sticker_id.unwrap_or(0))
+    } else if let Some(loc) = m.resolved_location() {
+        let coords = crate::location::format_coords(loc.lat, loc.lon);
+        let badge = match loc
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(label) => {
+                let safe_label = tui_safe_text(label);
+                format!("[Vị trí] {safe_label} ({coords}) [o: Mở bản đồ]")
+            }
+            None => format!("[Vị trí] Tọa độ ({coords}) [o: Mở bản đồ]"),
+        };
+        let orig = tui_safe_text(m.text.trim());
+        if !orig.is_empty() && !badge.contains(&orig) {
+            format!("{orig} {badge}")
+        } else {
+            badge
+        }
+    } else {
+        tui_safe_text(&m.text)
+    };
+    if !chat::is_location_tombstone_text(&m.text) {
+        if let Some(url) = &m.link_url {
+            if !url.is_empty() && !body.contains(url.as_str()) {
+                if !body.is_empty() {
+                    body.push(' ');
+                }
+                body.push_str(url);
+            }
+        }
+    }
+    if !m.reactions.is_empty() {
+        let icons: Vec<&str> = m.reactions.iter().map(|r| chat::icon_to_emoji(r)).collect();
+        body.push_str("  ");
+        body.push_str(&icons.join(" "));
+    }
+    if body.trim().is_empty() {
+        body = "(không có nội dung)".to_string();
+    }
+    body
+}
+
 fn build_chat_lines(
     thread: &Thread,
     width: usize,
@@ -4028,27 +4094,7 @@ fn build_chat_lines(
             }
         }
 
-        let mut body = if m.sticker_id.unwrap_or(0) > 0 {
-            format!("[Nhãn dán #{}]", m.sticker_id.unwrap_or(0))
-        } else {
-            tui_safe_text(&m.text)
-        };
-        if let Some(url) = &m.link_url {
-            if !url.is_empty() && !body.contains(url.as_str()) {
-                if !body.is_empty() {
-                    body.push(' ');
-                }
-                body.push_str(url);
-            }
-        }
-        if !m.reactions.is_empty() {
-            let icons: Vec<&str> = m.reactions.iter().map(|r| chat::icon_to_emoji(r)).collect();
-            body.push_str("  ");
-            body.push_str(&icons.join(" "));
-        }
-        if body.trim().is_empty() {
-            body = "(không có nội dung)".to_string();
-        }
+        let body = format_tui_message_body(m);
 
         let avail = width.saturating_sub(prefix_len).max(10);
         let is_hit = find_hl.contains(&idx);

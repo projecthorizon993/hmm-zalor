@@ -3,8 +3,8 @@
 //! 2. Cache (`<storage_root>/cache/<uin>` + shared cache)
 //! 3. System (`accounts/*_history.db`, session & settings JSONs)
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +71,169 @@ pub struct StorageSnapshot {
 static CUSTOM_STORAGE_ROOT: RwLock<Option<PathBuf>> = RwLock::new(None);
 static SCAN_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static LATEST_SNAPSHOT: Mutex<Option<StorageSnapshot>> = Mutex::new(None);
+static DOWNLOAD_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const MEDIA_EXTENSIONS: [&str; 12] = [
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "mp4", "mov", "webm", "mkv", "m4v",
+];
+
+/// Resolve the configured user download directory path without creating directories.
+/// Trims `configured`; empty values fall back to [`crate::account_manager::os_downloads_dir`].
+pub fn resolve_user_download_dir_path(configured: &str) -> PathBuf {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        crate::account_manager::os_downloads_dir()
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+/// Resolve and ensure the user download directory exists as a real directory.
+///
+/// # Errors
+/// Returns a Vietnamese error message containing the target path when the path already exists
+/// as a non-directory (including regular files or broken/file symlinks) or cannot be created.
+pub fn ensure_user_download_dir(configured: &str) -> Result<PathBuf, String> {
+    let dir = resolve_user_download_dir_path(configured);
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() {
+            match std::fs::metadata(&dir) {
+                Ok(target_meta) if target_meta.is_dir() => {}
+                _ => {
+                    return Err(format!(
+                        "Đường dẫn tải về không phải là thư mục: {}",
+                        dir.display()
+                    ));
+                }
+            }
+        } else if !meta.is_dir() {
+            return Err(format!(
+                "Đường dẫn tải về không phải là thư mục: {}",
+                dir.display()
+            ));
+        }
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Không thể tạo thư mục tải về ({}): {e}", dir.display()))?;
+    if !dir.is_dir() {
+        return Err(format!(
+            "Đường dẫn tải về không phải là thư mục: {}",
+            dir.display()
+        ));
+    }
+    Ok(dir)
+}
+
+/// Ensure the configured user download directory exists and accepts new files via an atomic
+/// unique write probe so read-only or unwritable targets fail fast before downloading.
+///
+/// # Errors
+/// Returns a Vietnamese error message when the directory cannot be created, is not a directory,
+/// or rejects creating a temporary probe file.
+pub fn ensure_writable_download_dir(configured: &str) -> Result<PathBuf, String> {
+    let dir = ensure_user_download_dir(configured)?;
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = DOWNLOAD_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let probe_path = dir.join(format!(".ctdozlite_dl_probe_{pid}_{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe_path)
+        {
+            Ok(file) => {
+                drop(file);
+                let _ = std::fs::remove_file(&probe_path);
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Không thể ghi vào thư mục tải về ({}): {e}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Không thể kiểm tra quyền ghi vào thư mục tải về ({})",
+        dir.display()
+    ))
+}
+
+/// Pick a safe flat file name for saved media: uses `hint` when it already carries a known media
+/// extension, else the URL's last path segment, else `zalo_<ts>.<ext>` derived from `content_type`.
+pub fn sanitize_media_file_name(hint: &str, url: &str, content_type: &str, ts: i64) -> String {
+    fn media_ext(name: &str) -> Option<&str> {
+        let (stem, ext) = name.rsplit_once('.')?;
+        (!stem.is_empty() && MEDIA_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+            .then_some(ext)
+    }
+    fn sanitize(name: &str) -> String {
+        let cleaned: String = name
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                c if c.is_control() => '_',
+                c => c,
+            })
+            .collect();
+        cleaned.trim().trim_matches('.').to_string()
+    }
+
+    let hint = sanitize(hint);
+    if media_ext(&hint).is_some() {
+        return hint;
+    }
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let segment = sanitize(path.rsplit(['/', '\\']).next().unwrap_or_default());
+    if media_ext(&segment).is_some() {
+        return segment;
+    }
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let ext = match mime.as_str() {
+        "image/png" => "png",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        "image/heic" => "heic",
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        m if m.starts_with("video/") => "mp4",
+        _ => "jpg",
+    };
+    format!("zalo_{ts}.{ext}")
+}
+
+/// Copy an existing local file (such as a cached video) into the configured user download
+/// directory using atomic unique naming without overwriting existing files.
+///
+/// # Errors
+/// Returns a Vietnamese error message when the download directory is invalid/unwritable,
+/// `file_name` is unsafe, `src_path` cannot be opened, or copying fails.
+pub fn copy_file_to_user_download_dir(
+    src_path: &Path,
+    configured_download_dir: &str,
+    file_name: &str,
+) -> Result<(String, String), String> {
+    use std::io::Write;
+
+    let target_dir = ensure_writable_download_dir(configured_download_dir)?;
+    let mut src = std::fs::File::open(src_path)
+        .map_err(|e| format!("Không thể đọc tập tin nguồn: {e}"))?;
+    let (mut dest, final_name, dest_path) = create_unique_file_atomic(&target_dir, file_name)?;
+    if let Err(e) = std::io::copy(&mut src, &mut dest).and_then(|_| dest.flush()) {
+        drop(dest);
+        let _ = std::fs::remove_file(&dest_path);
+        return Err(format!("Không thể lưu tập tin: {e}"));
+    }
+    Ok((final_name, dest_path.display().to_string()))
+}
 
 /// Configure the custom storage root from `AppSettings`. Empty string = current data directory.
 pub fn set_storage_root(custom: &str) {
@@ -252,13 +415,35 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn validate_atomic_file_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('\0')
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return Err("Tên tập tin không hợp lệ".to_string());
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err("Tên tập tin không hợp lệ".to_string()),
+    }
+}
+
 /// Atomically create a unique empty file in `target_dir` for `name` (appending ` (1)`, ` (2)`, ...
 /// before the extension on collision) using `create_new(true)`.
 /// Returns `(open_file, final_name, dest_path)`.
+///
+/// # Errors
+/// Returns an error if `name` is empty or contains traversal/path-separator characters,
+/// if `target_dir` cannot be created, or if file creation fails.
 pub fn create_unique_file_atomic(
     target_dir: &Path,
     name: &str,
 ) -> Result<(std::fs::File, String, PathBuf), String> {
+    validate_atomic_file_name(name)?;
     std::fs::create_dir_all(target_dir)
         .map_err(|e| format!("Không thể tạo thư mục lưu file: {e}"))?;
 
@@ -336,6 +521,59 @@ pub fn clear_all_caches() -> u64 {
         }
     }
     freed
+}
+
+/// Default automatic disk budget for temporary cache files (`cache/`): 64 MiB.
+pub const DEFAULT_CACHE_DISK_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// Evict oldest files (by modification time) in `cache/` until total size is at or below
+/// `max_bytes`. Returns total bytes freed.
+pub fn prune_cache_to_budget(max_bytes: u64) -> u64 {
+    let root = cache_root();
+    if !root.is_dir() {
+        return 0;
+    }
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    collect_cache_files(&root, &mut files, &mut total);
+    if total <= max_bytes {
+        return 0;
+    }
+    files.sort_by_key(|(_, _, mtime)| *mtime);
+    let mut freed = 0u64;
+    for (path, len, _) in files {
+        if total.saturating_sub(freed) <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            freed = freed.saturating_add(len);
+        }
+    }
+    freed
+}
+
+fn collect_cache_files(
+    dir: &Path,
+    out: &mut Vec<(PathBuf, u64, std::time::SystemTime)>,
+    total: &mut u64,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_cache_files(&path, out, total);
+        } else if meta.is_file() {
+            let len = meta.len();
+            *total = total.saturating_add(len);
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            out.push((path, len, mtime));
+        }
+    }
 }
 
 fn clear_dir_contents(dir: &Path) -> u64 {
@@ -635,18 +873,51 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-pub fn open_in_file_manager(path: &Path) {
+pub fn normalize_windows_explorer_path(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('"') || trimmed.contains('\0') {
+        return None;
+    }
+    let replaced = trimmed.replace('/', "\\");
+    let stripped = if let Some(unc) = replaced.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = replaced.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        replaced
+    };
+    let clean = if stripped.len() > 3 {
+        stripped.trim_end_matches('\\').to_string()
+    } else {
+        stripped
+    };
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+pub fn windows_explorer_select_arg(path: &str) -> Option<String> {
+    normalize_windows_explorer_path(path).map(|clean| format!("/select,\"{clean}\""))
+}
+
+pub fn try_open_in_file_manager(path: &Path) -> Result<(), String> {
     let _ = std::fs::create_dir_all(path);
     #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer").arg(path).spawn();
-    }
+    let res = {
+        let target = normalize_windows_explorer_path(&path.to_string_lossy())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        std::process::Command::new("explorer").arg(target).spawn()
+    };
     #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(path).spawn();
-    }
+    let res = std::process::Command::new("open").arg(path).spawn();
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
-    }
+    let res = std::process::Command::new("xdg-open").arg(path).spawn();
+    res.map(|_| ())
+        .map_err(|e| format!("Không thể mở thư mục ({}): {e}", path.display()))
+}
+
+pub fn open_in_file_manager(path: &Path) {
+    let _ = try_open_in_file_manager(path);
 }

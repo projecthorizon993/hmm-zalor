@@ -95,7 +95,7 @@ CMAKE_POLICY_VERSION_MINIMUM=3.5 cargo build --release --locked --bin ctdozlite
 We thank **VNG Corporation** and the **Zalo** team for building the platform serving millions of users.
 
 - **Independent Reimplementation & Trademarks:** Written from scratch in Rust via static protocol study for interoperability research. We claim no rights to the `Zalo` name/logo (used descriptively only) and redistribute no Zalo binaries in releases.
-- **Third-Party & Research Assets:** Reference files in `web-bundle/` and UI test stickers in `src/assets/ami_fat_cat/` belong to their respective owners and will be **removed immediately** upon request.
+- **Third-Party Assets:** UI test stickers in `src/assets/ami_fat_cat/` belong to their respective owners and will be **removed immediately** upon request. The legacy `web-bundle/` directory has been removed from this repository.
 - **72-Hour Takedown Commitment:** Legitimate requests from VNG Corporation, Zalo representatives, or rights holders via **GitHub Issues** or maintainer email will receive a response and action within **72 hours**.
 
 ## 📜 License

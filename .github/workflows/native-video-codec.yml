@@ -4,11 +4,13 @@ on:
   pull_request:
     paths:
       - 'crates/native-video-codec/**'
+      - 'crates/native-video-ingress/**'
       - '.github/workflows/native-video-codec.yml'
   push:
     branches: [main]
     paths:
       - 'crates/native-video-codec/**'
+      - 'crates/native-video-ingress/**'
       - '.github/workflows/native-video-codec.yml'
 
 permissions:
@@ -36,3 +38,5 @@ jobs:
         run: command -v nasm >/dev/null 2>&1 || brew install nasm
       - name: Test codec
         run: cargo test --locked --manifest-path crates/native-video-codec/Cargo.toml
+      - name: Test ingress
+        run: cargo test --locked --manifest-path crates/native-video-ingress/Cargo.toml

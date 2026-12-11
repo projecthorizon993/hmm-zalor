@@ -1015,19 +1015,102 @@ pub fn extract_voip_controls(data_node: &Value) -> Vec<Value> {
     voip_events
 }
 
-/// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return incoming VoIP
-/// control events, real-time conversation mute/unmute events, typing indicators, seen events,
-/// and mobile sync control events (`transfer_msg` / `syncmsgmb` / `transfer_sync2`).
-pub async fn poll_control_events(
+/// Decoded control events returned by a single `lp_control` long-poll cycle.
+#[derive(Debug, Default)]
+pub struct PolledControlEvents {
+    pub voip: Vec<Value>,
+    pub mute: Vec<crate::chat::MuteControlEvent>,
+    pub typing: Vec<crate::chat::TypingEvent>,
+    pub seen: Vec<crate::chat::SeenEvent>,
+    pub sync: Vec<crate::chat::MobileSyncControlEvent>,
+    pub archived_chat: Vec<crate::chat::ArchivedChatControlEvent>,
+    pub archived_chat_status: Vec<crate::chat::ArchivedChatStatusEvent>,
+    /// True on an initial-cursor poll when historical `my_settings` events contained
+    /// `archived_chat_status`, signalling the worker to run an authoritative GET instead of
+    /// applying historical replay values directly.
+    pub archived_status_needs_resync: bool,
+    /// True on an initial-cursor poll when historical `mute` events were present, signalling the
+    /// worker to fetch the authoritative `/api/social/profile/getmute` snapshot instead of
+    /// applying stale replay events directly.
+    pub mute_needs_resync: bool,
+}
+
+/// Decode a single `lp_control` response payload into structured control events.
+///
+/// On an initial-cursor poll (`"1"` or `"0"`), historical `archived_chat` events are preserved
+/// only to drive version-guarded authoritative list reconciliation, while `archived_chat_status`
+/// updates are converted into [`PolledControlEvents::archived_status_needs_resync`] so stale
+/// cursor-`1` replay values cannot overwrite current account settings.
+pub fn decode_polled_control_events(
+    data_node: &Value,
+    is_initial_cursor: bool,
+    now_sec: i64,
+) -> PolledControlEvents {
+    let mute = crate::chat::extract_mute_controls(data_node, now_sec);
+    let (typing, seen) = crate::chat::extract_typing_and_seen_controls(data_node);
+    let archived_chat = crate::chat::extract_archived_chat_controls(data_node);
+    let archived_chat_status = crate::chat::extract_archived_chat_status_controls(data_node);
+    if is_initial_cursor {
+        let now_ms = now_sec.saturating_mul(1000);
+        let fresh_invites: Vec<Value> = extract_voip_controls(data_node)
+            .into_iter()
+            .filter(|ev| {
+                let act = ev.get("act").and_then(Value::as_str).unwrap_or("");
+                if !matches!(act, "request" | "group_request") {
+                    return false;
+                }
+                let ev_ts = ev
+                    .get("data")
+                    .and_then(|d| d.get("ts"))
+                    .and_then(|v| {
+                        v.as_i64()
+                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                    })
+                    .unwrap_or(0);
+                let ev_ms = if ev_ts > 0 && ev_ts < 10_000_000_000 {
+                    ev_ts * 1000
+                } else {
+                    ev_ts
+                };
+                ev_ms > 0 && now_ms.saturating_sub(ev_ms) <= 45_000
+            })
+            .collect();
+        return PolledControlEvents {
+            voip: fresh_invites,
+            mute: Vec::new(),
+            typing,
+            seen,
+            sync: Vec::new(),
+            archived_chat,
+            archived_chat_status: Vec::new(),
+            archived_status_needs_resync: !archived_chat_status.is_empty(),
+            mute_needs_resync: crate::chat::has_mute_control_items(data_node),
+        };
+    }
+    let sync = crate::chat::extract_mobile_sync_controls(data_node);
+    let voip = extract_voip_controls(data_node);
+    PolledControlEvents {
+        voip,
+        mute,
+        typing,
+        seen,
+        sync,
+        archived_chat,
+        archived_chat_status,
+        archived_status_needs_resync: false,
+        mute_needs_resync: false,
+    }
+}
+
+/// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return all decoded
+/// control events including `archived_chat` and `my_settings` updates.
+///
+/// # Errors
+/// Returns an error when not signed in or when the HTTP request fails.
+pub async fn poll_control_events_full(
     s: &Session,
     state: &mut CtrlPollState,
-) -> Result<(
-    Vec<Value>,
-    Vec<crate::chat::MuteControlEvent>,
-    Vec<crate::chat::TypingEvent>,
-    Vec<crate::chat::SeenEvent>,
-    Vec<crate::chat::MobileSyncControlEvent>,
-)> {
+) -> Result<PolledControlEvents> {
     if s.login.is_none() {
         bail!("chưa đăng nhập");
     }
@@ -1052,57 +1135,43 @@ pub async fn poll_control_events(
     }
     state.update_from_response(data_node);
     crate::chat::dispatch_file_done_controls(data_node);
-    let mute_events = crate::chat::extract_mute_controls(data_node, ts);
-    let (typing_events, seen_events) = crate::chat::extract_typing_and_seen_controls(data_node);
-    if is_initial_cursor {
-        // First poll with cursor "1" syncs `lastActionId`, but preserve any fresh (< 45s) incoming
-        // `request` / `group_request` invite so a call ringing right as the app opens is not dropped.
-        let now_ms = (crate::login::unix_now() * 1000) as i64;
-        let fresh_invites: Vec<Value> = extract_voip_controls(data_node)
-            .into_iter()
-            .filter(|ev| {
-                let act = ev.get("act").and_then(Value::as_str).unwrap_or("");
-                if !matches!(act, "request" | "group_request") {
-                    return false;
-                }
-                let ev_ts = ev
-                    .get("data")
-                    .and_then(|d| d.get("ts"))
-                    .and_then(|v| {
-                        v.as_i64()
-                            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                    })
-                    .unwrap_or(0);
-                let ev_ms = if ev_ts > 0 && ev_ts < 10_000_000_000 {
-                    ev_ts * 1000
-                } else {
-                    ev_ts
-                };
-                ev_ms > 0 && now_ms.saturating_sub(ev_ms) <= 45_000
-            })
-            .collect();
-        return Ok((
-            fresh_invites,
-            mute_events,
-            typing_events,
-            seen_events,
-            Vec::new(),
-        ));
-    }
-    let sync_events = crate::chat::extract_mobile_sync_controls(data_node);
-    let events = extract_voip_controls(data_node);
-    if !events.is_empty() {
+    let decode_now = crate::login::unix_now();
+    let events = decode_polled_control_events(data_node, is_initial_cursor, decode_now);
+    if !is_initial_cursor && !events.voip.is_empty() {
         trace_line(
             "CTRL",
             format!(
                 "n={} lastActionId={} raw={}",
-                events.len(),
+                events.voip.len(),
                 state.last_action_id,
                 data_node
             ),
         );
     }
-    Ok((events, mute_events, typing_events, seen_events, sync_events))
+    Ok(events)
+}
+
+/// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return incoming VoIP
+/// control events, real-time conversation mute/unmute events, typing indicators, seen events,
+/// and mobile sync control events (`transfer_msg` / `syncmsgmb` / `transfer_sync2`).
+pub async fn poll_control_events(
+    s: &Session,
+    state: &mut CtrlPollState,
+) -> Result<(
+    Vec<Value>,
+    Vec<crate::chat::MuteControlEvent>,
+    Vec<crate::chat::TypingEvent>,
+    Vec<crate::chat::SeenEvent>,
+    Vec<crate::chat::MobileSyncControlEvent>,
+)> {
+    let batch = poll_control_events_full(s, state).await?;
+    Ok((
+        batch.voip,
+        batch.mute,
+        batch.typing,
+        batch.seen,
+        batch.sync,
+    ))
 }
 
 /// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return any incoming VoIP control events.

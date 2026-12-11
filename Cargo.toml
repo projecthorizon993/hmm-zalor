@@ -1,6 +1,6 @@
 [package]
 name = "ctdozlite"
-version = "0.1.5"
+version = "0.1.7-beta"
 edition = "2021"
 authors = ["TIPC1110 <tienichpc1110@gmail.com>", "Đỗ Thành (thanhdo1110) <https://github.com/thanhdo1110>"]
 description = "Lightweight, high-performance native Zalo PC client written in Rust (zero Node.js, zero Electron)"
@@ -34,7 +34,7 @@ eframe = { version = "0.29", default-features = false, features = ["default_font
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tga", "qoi", "pnm"] }
 ratatui = "0.29"
 crossterm = "0.28"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "blob"] }
 cpal = "0.15"
 opus = "0.3"
 rusty_mp3 = "1"
@@ -50,6 +50,11 @@ pdf-extract = "0.12.1"
 calamine = "0.38.0"
 cfb = "0.16.0"
 rhai = { version = "1", features = ["sync"] }
+tar = "0.4"
+zeroize = "1"
+jxl-oxide = { version = "0.12.6", default-features = false }
+hayro = "0.10.0"
+resvg = { version = "0.51.0", default-features = false, features = ["svgz", "raster-images"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # StatusNotifierItem tray icon (GNOME AppIndicator extension, KDE, XFCE); pure-Rust D-Bus via zbus.
@@ -69,11 +74,17 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
+    "Win32_UI_Controls",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lib]
 name = "zalo_rust"

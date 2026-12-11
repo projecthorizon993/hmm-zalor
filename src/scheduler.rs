@@ -306,8 +306,26 @@ pub fn schedule_message(
     deliver_at: i64,
     now_ts: i64,
 ) -> Result<ScheduledMessage> {
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
+    validate_scheduled_message(thread_id, text, deliver_at, now_ts)?;
+    let conn = open_scheduler_db(db_path)?;
+    insert_scheduled_message(
+        &conn,
+        thread_id,
+        thread_name,
+        is_group,
+        text,
+        deliver_at,
+        now_ts,
+    )
+}
+
+pub(crate) fn validate_scheduled_message(
+    thread_id: &str,
+    text: &str,
+    deliver_at: i64,
+    now_ts: i64,
+) -> Result<()> {
+    if text.trim().is_empty() {
         anyhow::bail!("Nội dung tin nhắn hẹn giờ không được để trống");
     }
     if thread_id.trim().is_empty() {
@@ -316,7 +334,19 @@ pub fn schedule_message(
     if deliver_at <= now_ts {
         anyhow::bail!("Thời điểm phát tin phải lớn hơn thời gian hiện tại");
     }
-    let conn = open_scheduler_db(db_path)?;
+    Ok(())
+}
+
+pub(crate) fn insert_scheduled_message(
+    conn: &Connection,
+    thread_id: &str,
+    thread_name: &str,
+    is_group: bool,
+    text: &str,
+    deliver_at: i64,
+    now_ts: i64,
+) -> Result<ScheduledMessage> {
+    let trimmed = text.trim();
     conn.execute(
         "INSERT INTO scheduled_messages (thread_id, thread_name, is_group, text, deliver_at, created_at, status, error_msg)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', '')",
@@ -348,7 +378,22 @@ pub fn list_pending_scheduled(
     db_path: &str,
     thread_id: Option<&str>,
 ) -> Result<Vec<ScheduledMessage>> {
-    let conn = open_scheduler_db(db_path)?;
+    let conn = Connection::open(db_path)?;
+    list_pending_scheduled_on(&conn, thread_id)
+}
+
+pub(crate) fn list_pending_scheduled_on(
+    conn: &Connection,
+    thread_id: Option<&str>,
+) -> Result<Vec<ScheduledMessage>> {
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scheduled_messages')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     if let Some(tid) = thread_id {
         let mut stmt = conn.prepare(
@@ -415,6 +460,10 @@ pub fn update_scheduled_message(
 /// Cancel and remove a scheduled message before it is sent (#38).
 pub fn cancel_scheduled_message(db_path: &str, id: i64) -> Result<bool> {
     let conn = open_scheduler_db(db_path)?;
+    cancel_scheduled_message_on(&conn, id)
+}
+
+pub(crate) fn cancel_scheduled_message_on(conn: &Connection, id: i64) -> Result<bool> {
     let changed = conn.execute(
         "DELETE FROM scheduled_messages WHERE id = ?1 AND status != 'sent'",
         params![id],

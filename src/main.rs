@@ -79,6 +79,10 @@ fn main() -> Result<()> {
             }
         });
     }
+    #[cfg(windows)]
+    if data_dir::set_persistent_directory(&args)? {
+        return Ok(());
+    }
     let data_path = data_dir::initialize(&args)?;
     if args.iter().any(|a| a == "--print-data-dir") {
         println!("{}", data_path.display());
@@ -186,16 +190,7 @@ fn main() -> Result<()> {
         .unwrap_or(10);
     let tg_dry = args.iter().any(|a| a == "--dry-run");
     let tg_media = args.iter().any(|a| a == "--media");
-    let api_port: Option<u16> = args
-        .iter()
-        .position(|a| a == "--api-port")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.parse::<u16>().ok())
-        .or_else(|| {
-            std::env::var("CTDOZLITE_API_PORT")
-                .ok()
-                .and_then(|v| v.parse::<u16>().ok())
-        });
+    let api_port = data_dir::api_port(&args);
     let cli_proxy: Option<String> = args
         .iter()
         .position(|a| a == "--proxy")
@@ -329,11 +324,10 @@ fn main() -> Result<()> {
             anyhow::bail!("--tg-bridge yêu cầu --tg-map \"<tg_chat>[/topic]:<zalo_tid>[,...]\"");
         }
         let db = store::db_path_for_account(s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or(""));
-        let data_dir = data_dir::initialize(&args)?;
         return run_async(tg_bridge::run_bridge_loop_full(
             s,
             db,
-            data_dir,
+            data_path,
             tg_quota_gb * 1024 * 1024 * 1024,
             map,
             tg_owner,
@@ -413,17 +407,10 @@ fn main() -> Result<()> {
         if !startup_uin.is_empty() {
             let _ = account_manager::save_current_account_snapshot(startup_uin);
         }
-        let mut initial_threads = chat::load_threads_cache_for(startup_uin);
-        // Hydrate từ đúng account DB (read-point/vanish/note lưu theo acc, #119).
         let startup_db = store::db_path_for_account(startup_uin);
         if let Some(b) = plugins::bus() {
-            b.set_db_path(startup_db.clone());
+            b.set_db_path(startup_db);
         }
-        store::load_history_into_threads(
-            &startup_db,
-            &mut initial_threads,
-            store::MessageStore::PRELOAD_MSGS,
-        );
 
         let app_session = s;
         // Borrowed, not moved: the guard (and its lock) must outlive the creator closure.
@@ -440,7 +427,7 @@ fn main() -> Result<()> {
                     cc,
                     app_session,
                     dev_mode,
-                    initial_threads,
+                    Vec::new(),
                 )))
             }),
         )

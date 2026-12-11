@@ -23,17 +23,16 @@ Client Zalo Desktop thuần **Rust** (`eframe`/`egui` + `ratatui`), kết nối 
 
 ---
 
-## Có gì mới trong v0.1.5
+## Có gì mới trong v0.1.6 & bản thử nghiệm v0.1.7-beta
 
-v0.1.5 tái cấu trúc phần lớn ứng dụng, từ giao diện desktop và terminal đến đồng bộ lịch sử, quản lý tài khoản, lưu trữ và cập nhật. Bản này giảm công việc lặp khi đồng bộ và bắt buộc xác minh SHA-256 trước khi cài bản cập nhật.
+- **Ổn định (`v0.1.6` — mặc định):** Nhập bản sao lưu Zalo Desktop (`V2`), đồng bộ hai chiều hộp thư Ưu tiên / Khác, xem bản đồ tin nhắn vị trí, sửa 5 lỗi giao diện/ảnh/RAM khởi động ([#215](https://github.com/ctdoteam1110/ctdozlite/issues/215)–[#218](https://github.com/ctdoteam1110/ctdozlite/issues/218), [#245](https://github.com/ctdoteam1110/ctdozlite/issues/245)). Xem chi tiết tại [Changelog v0.1.6](CHANGELOG.md#016---2026-12-08).
+- **Thử nghiệm ([`v0.1.7-beta` Pre-release](https://github.com/ctdoteam1110/ctdozlite/releases/tag/v0.1.7-beta)):** Dành cho người dùng trải nghiệm sớm (**không tự nhắc cập nhật** trên bản `0.1.6`) — mã hoá phiên đăng nhập bằng `session_vault`, tối ưu RAM xuống **< 100 MB Working Set**, trình xem trước tệp thuần Rust **40+ định dạng** (`hayro` PDF, `resvg` SVG, slide/Word trực quan, file nén, mã nguồn), đồng bộ tắt thông báo hai chiều ([#269](https://github.com/ctdoteam1110/ctdozlite/pull/269)), lưu file đúng `download_dir` ([#275](https://github.com/ctdoteam1110/ctdozlite/pull/275)) và sửa các lỗi giao diện/toast. Xem [Changelog v0.1.7-beta](CHANGELOG.md#017-beta---2026-12-11).
 
-Xem thay đổi và giới hạn còn lại trong [Changelog v0.1.5](CHANGELOG.md#015---2026-12-01).
+## ⚡ Hiệu năng thực tế (`v0.1.4` → `v0.1.7-beta`)
 
-## ⚡ Hiệu năng thực tế (`v0.1.4`)
-
-| Chỉ số (Windows 11, `--release`) | Zalo PC (Electron) | `ctdozlite` (Rust Native) |
+| Chỉ số (Windows 11) | Zalo PC (Electron) | `ctdozlite` (Rust Native) |
 | :--- | :--- | :--- |
-| **RAM khi chờ (Working Set)** | 1.800 – 1.975 MB | **~156 MB** *(Private: ~62 – 80 MB, tiết kiệm >91%)* |
+| **RAM khi chờ (Working Set)** | 1.800 – 1.975 MB | **~97 MB** *(v0.1.7-beta; tiết kiệm >94%)* |
 | **Số tiến trình nền** | 7 tiến trình | **1 tiến trình duy nhất** |
 | **Kích thước binary** | ~136 MB | **~47,6 MB** *(~17,2 MB khi strip symbols)* |
 | **Khởi động cửa sổ** | 2,5 – 4,0 giây | **~0,04 – 0,15 giây** |
@@ -97,7 +96,7 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 ![Cảnh báo bảo mật dữ liệu & khóa phiên](docs/assets/security-vi.svg)
 
 > [!CAUTION]
-> - **Bảo vệ khóa phiên (`SESSION_SECURITY.md`):** Tệp `session.json` chứa `zpw_sek`, `zpw_enk` và IMEI cho phép truy cập thẳng tài khoản mà không cần đăng nhập lại. Tuyệt đối **không gửi, đính kèm vào Issue hay commit** `session.json`, `*.db`, `app_settings.json`, `*.log`. Nếu lỡ lộ, mở ngay Zalo trên điện thoại (*Cài đặt → Tài khoản và bảo mật → Lịch sử đăng nhập*) để đăng xuất.
+> - **Bảo vệ khóa phiên (`SESSION_SECURITY.md`):** Tệp `session.json` (từ `v0.1.7-beta` được mã hoá cục bộ qua `session_vault` — DPAPI trên Windows, khóa theo máy/người dùng trên macOS/Linux) chứa thông tin phiên `zpw_sek`, `zpw_enk` và IMEI. Tuyệt đối **không gửi, đính kèm vào Issue hay commit** `session.json`, `*.db`, `app_settings.json`, `*.log`. Nếu lỡ lộ, mở ngay Zalo trên điện thoại (*Cài đặt → Tài khoản và bảo mật → Lịch sử đăng nhập*) để đăng xuất.
 > - **Dữ liệu hoàn toàn cục bộ:** Mặc định ứng dụng chỉ kết nối trực tiếp máy chủ Zalo chính thức (giống `chat.zalo.me`). Nội dung chat chỉ đi tới bên thứ ba khi chính bạn bật **Trợ lý AI** (endpoint LLM tự chọn) hoặc **Cầu nối Telegram ↔ Zalo**.
 
 ---
@@ -135,7 +134,7 @@ Trên Windows PowerShell: `$env:CMAKE_POLICY_VERSION_MINIMUM="3.5"; cargo build 
 `ctdozlite` trân trọng cảm ơn **VNG Corporation** và đội ngũ **Zalo** đã xây dựng nền tảng nhắn tin phục vụ hàng chục triệu người dùng Việt Nam.
 
 - **Không sở hữu thương hiệu & Không phân phối lại mã gốc:** Toàn bộ ứng dụng được viết lại độc lập bằng Rust từ nghiên cứu phân tích tĩnh gói cài đặt công khai nhằm mục đích học tập tương thích giao thức. Chúng tôi không sở hữu thương hiệu/logo `Zalo` (chỉ dùng ở mức mô tả tương thích) và không đóng gói mã máy hay tài nguyên gốc của Zalo trong bản phát hành.
-- **Tài nguyên nghiên cứu & bên thứ ba:** Thư mục `web-bundle/` (phục vụ đối chiếu giao thức) và bộ ảnh thử nghiệm `src/assets/ami_fat_cat/` (tác phẩm của họa sĩ gốc) không thuộc quyền sở hữu của dự án và sẽ được **gỡ bỏ ngay lập tức** khi chủ sở hữu yêu cầu.
+- **Tài nguyên thử nghiệm bên thứ ba:** Bộ ảnh thử nghiệm `src/assets/ami_fat_cat/` (tác phẩm của họa sĩ gốc) không thuộc quyền sở hữu của dự án và sẽ được **gỡ bỏ ngay lập tức** khi chủ sở hữu yêu cầu. Thư mục `web-bundle/` trước đây đã được gỡ bỏ hoàn toàn khỏi kho mã nguồn.
 - **Cam kết phản hồi trong 72 giờ:** Mọi yêu cầu hợp pháp từ VNG Corporation, đại diện Zalo hoặc chủ sở hữu quyền (gỡ bỏ, đổi tên, điều chỉnh nội dung) qua **GitHub Issues** hoặc email maintainer đều được phản hồi và thực thi trong vòng **72 giờ**.
 
 ## 📜 Giấy phép

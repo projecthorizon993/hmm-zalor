@@ -434,23 +434,56 @@ pub struct GitHubReleaseMetadata {
     pub sha256sums_url: Option<String>,
 }
 
-/// Compare semantic versions (`"v0.0.4"` > `"0.0.3"`).
+/// Compare semantic versions (`"v0.0.4"` > `"0.0.3"`, `"0.1.7"` > `"0.1.7-beta"`, `"0.1.7-beta.2"` > `"0.1.7-beta"`).
 pub fn is_newer_semver(remote: &str, current: &str) -> bool {
-    let parse = |s: &str| -> (u64, u64, u64, bool) {
+    #[derive(Eq, PartialEq)]
+    enum PreIdent<'a> {
+        Num(u64),
+        Str(&'a str),
+    }
+    impl Ord for PreIdent<'_> {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            match (self, other) {
+                (Self::Num(a), Self::Num(b)) => a.cmp(b),
+                (Self::Num(_), Self::Str(_)) => std::cmp::Ordering::Less,
+                (Self::Str(_), Self::Num(_)) => std::cmp::Ordering::Greater,
+                (Self::Str(a), Self::Str(b)) => a.cmp(b),
+            }
+        }
+    }
+    impl PartialOrd for PreIdent<'_> {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    fn parse_semver<'a>(s: &'a str) -> (u64, u64, u64, bool, Vec<PreIdent<'a>>) {
         let trimmed = s.trim().trim_start_matches(['v', 'V']);
-        let (core, rest) = trimmed
-            .split_once(['-', '+'])
-            .map_or((trimmed, ""), |(c, r)| (c, r));
-        let is_stable = !trimmed.contains('-') || rest.is_empty();
+        let no_build = trimmed.split('+').next().unwrap_or(trimmed);
+        let (core, pre_raw) = no_build.split_once('-').map_or((no_build, ""), |(c, r)| (c, r));
+        let is_stable = pre_raw.is_empty();
         let mut parts = core.split('.').filter_map(|p| p.trim().parse::<u64>().ok());
+        let pre: Vec<PreIdent<'a>> = if is_stable {
+            Vec::new()
+        } else {
+            pre_raw
+                .split('.')
+                .filter(|p| !p.is_empty())
+                .map(|p| match p.parse::<u64>() {
+                    Ok(n) => PreIdent::Num(n),
+                    Err(_) => PreIdent::Str(p),
+                })
+                .collect()
+        };
         (
             parts.next().unwrap_or(0),
             parts.next().unwrap_or(0),
             parts.next().unwrap_or(0),
             is_stable,
+            pre,
         )
-    };
-    parse(remote) > parse(current)
+    }
+    parse_semver(remote) > parse_semver(current)
 }
 
 /// Score a release asset filename for a target `(os, arch)` pair.
@@ -611,6 +644,43 @@ pub fn parse_sha256sums_for_asset(sha256sums_text: &str, asset_name: &str) -> Op
     None
 }
 
+/// Pick the highest non-draft release from a GitHub `/releases` array.
+/// When `include_beta` is false, prereleases and hyphenated tags are skipped.
+pub fn select_best_github_release<'a>(
+    releases: &'a [serde_json::Value],
+    include_beta: bool,
+) -> Option<&'a serde_json::Value> {
+    let mut best: Option<(&'a serde_json::Value, &str)> = None;
+    for rel in releases {
+        if rel.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let tag = rel
+            .get("tag_name")
+            .or_else(|| rel.get("version"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if tag.is_empty() {
+            continue;
+        }
+        let is_pre = rel
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || tag.trim().trim_start_matches(['v', 'V']).contains('-');
+        if !include_beta && is_pre {
+            continue;
+        }
+        match best {
+            None => best = Some((rel, tag)),
+            Some((_, best_tag)) if is_newer_semver(tag, best_tag) => best = Some((rel, tag)),
+            _ => {}
+        }
+    }
+    best.map(|(rel, _)| rel)
+}
+
 /// Parse either a GitHub Releases API JSON object (`/releases/latest`) or a `latest.json`
 /// manifest object into [`GitHubReleaseMetadata`].
 pub fn parse_github_release_value(
@@ -619,6 +689,7 @@ pub fn parse_github_release_value(
     repo_slug: &str,
     target_os: &str,
     target_arch: &str,
+    include_beta: bool,
 ) -> GitHubReleaseMetadata {
     let raw_tag = rel
         .get("tag_name")
@@ -626,8 +697,12 @@ pub fn parse_github_release_value(
         .and_then(|v| v.as_str())
         .unwrap_or(current_ver);
     let latest_ver = raw_tag.trim().trim_start_matches(['v', 'V']).to_string();
-    let has_update = is_newer_semver(&latest_ver, current_ver);
-
+    let is_prerelease = rel
+        .get("prerelease")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || latest_ver.contains('-');
+    let has_update = (include_beta || !is_prerelease) && is_newer_semver(&latest_ver, current_ver);
     let release_title = rel
         .get("name")
         .and_then(|v| v.as_str())
@@ -819,5 +894,62 @@ pub fn notify_os_new_update(latest_version: &str, current_version: &str, release
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn();
+    }
+}
+
+#[cfg(test)]
+mod prerelease_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn prerelease_beta_respects_opt_in_channel() {
+        let beta_rel = json!({
+            "tag_name": "v0.1.7-beta",
+            "prerelease": true,
+            "name": "ctdozlite v0.1.7-beta",
+            "body": "Beta notes",
+            "assets": []
+        });
+        let meta = parse_github_release_value(&beta_rel, "0.1.6", "ctdoteam1110/ctdozlite", "windows", "x86_64", false);
+        assert!(!meta.has_update, "0.1.6 stable users must not be prompted for 0.1.7-beta when beta is off");
+
+        let meta_opt_in = parse_github_release_value(&beta_rel, "0.1.6", "ctdoteam1110/ctdozlite", "windows", "x86_64", true);
+        assert!(meta_opt_in.has_update, "0.1.6 user opted into beta must see 0.1.7-beta");
+
+        let beta_tag_only = json!({
+            "tag_name": "v0.1.7-beta",
+            "assets": []
+        });
+        let meta2 = parse_github_release_value(&beta_tag_only, "0.1.6", "ctdoteam1110/ctdozlite", "windows", "x86_64", false);
+        assert!(!meta2.has_update, "hyphenated prerelease tag must not prompt update even without prerelease bool");
+
+        let stable_017 = json!({
+            "tag_name": "v0.1.7",
+            "prerelease": false,
+            "assets": []
+        });
+        let meta3 = parse_github_release_value(&stable_017, "0.1.7-beta", "ctdoteam1110/ctdozlite", "windows", "x86_64", false);
+        assert!(meta3.has_update, "stable 0.1.7 must upgrade 0.1.7-beta testers");
+
+        let beta_2 = json!({
+            "tag_name": "v0.1.7-beta.2",
+            "prerelease": true,
+            "assets": []
+        });
+        let meta4 = parse_github_release_value(&beta_2, "0.1.7-beta", "ctdoteam1110/ctdozlite", "windows", "x86_64", true);
+        assert!(meta4.has_update, "0.1.7-beta.2 must upgrade 0.1.7-beta when beta is enabled");
+
+        let releases = vec![beta_2.clone(), stable_017.clone(), beta_rel.clone()];
+        assert_eq!(
+            select_best_github_release(&releases, false).and_then(|r| r.get("tag_name")).and_then(|v| v.as_str()),
+            Some("v0.1.7")
+        );
+        let newer_beta = json!({"tag_name": "v0.1.8-beta", "prerelease": true});
+        let releases_with_next_beta = vec![newer_beta, stable_017, beta_2];
+        assert_eq!(
+            select_best_github_release(&releases_with_next_beta, true).and_then(|r| r.get("tag_name")).and_then(|v| v.as_str()),
+            Some("v0.1.8-beta")
+        );
     }
 }

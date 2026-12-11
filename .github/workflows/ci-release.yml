@@ -37,6 +37,9 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag_name: ${{ steps.version.outputs.tag_name }}
+      numeric_version: ${{ steps.version.outputs.numeric_version }}
+      pkg_version: ${{ steps.version.outputs.pkg_version }}
+      is_prerelease: ${{ steps.version.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,9 +63,17 @@ jobs:
             fi
           fi
 
+          numeric_version="${version%%-*}"
+          pkg_version="${version//-/\~}"
+          is_prerelease="false"
+          if [[ "$version" == *-* ]]; then
+            is_prerelease="true"
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "tag_name=v$version" >> "$GITHUB_OUTPUT"
-
+          echo "numeric_version=$numeric_version" >> "$GITHUB_OUTPUT"
+          echo "pkg_version=$pkg_version" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$is_prerelease" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             tag_version="${GITHUB_REF_NAME#v}"
             if [[ "$tag_version" != "$version" ]]; then
@@ -106,6 +117,7 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      PKG_VERSION: ${{ needs.prepare.outputs.pkg_version }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -130,7 +142,7 @@ jobs:
           cp src/assets/app_icon.png pkg_deb/usr/share/icons/hicolor/256x256/apps/ctdozlite.png
           cat > pkg_deb/DEBIAN/control << EOF
           Package: ctdozlite
-          Version: ${VERSION}
+          Version: ${PKG_VERSION}
           Section: net
           Priority: optional
           Architecture: amd64
@@ -170,7 +182,7 @@ jobs:
           /usr/share/applications/ctdozlite.desktop
           /usr/share/icons/hicolor/256x256/apps/ctdozlite.png
           EOF
-          sed -i "s/@VERSION@/${VERSION}/" rpmbuild/SPECS/ctdozlite.spec
+          sed -i "s/@VERSION@/${PKG_VERSION}/" rpmbuild/SPECS/ctdozlite.spec
           rpmbuild --define "_topdir $(pwd)/rpmbuild" -bb rpmbuild/SPECS/ctdozlite.spec
           cp rpmbuild/RPMS/x86_64/*.rpm "dist/ctdozlite-${VERSION}-1.x86_64.rpm"
       - name: Package .AppImage (Universal single-file executable for all Linux distros)
@@ -222,6 +234,7 @@ jobs:
     runs-on: ubuntu-22.04
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      PKG_VERSION: ${{ needs.prepare.outputs.pkg_version }}
     container:
       image: rust:bullseye
     steps:
@@ -250,7 +263,7 @@ jobs:
           cp src/assets/app_icon.png pkg_deb/usr/share/icons/hicolor/256x256/apps/ctdozlite.png
           cat > pkg_deb/DEBIAN/control << EOF
           Package: ctdozlite
-          Version: ${VERSION}
+          Version: ${PKG_VERSION}
           Section: net
           Priority: optional
           Architecture: amd64
@@ -283,6 +296,7 @@ jobs:
     runs-on: windows-latest
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      NUMERIC_VERSION: ${{ needs.prepare.outputs.numeric_version }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -298,7 +312,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\ctdozlite.exe "dist\ctdozlite-$($env:VERSION)-portable-windows-x86_64.exe"
           Compress-Archive -Path "dist\ctdozlite-$($env:VERSION)-portable-windows-x86_64.exe","README.md","LICENSE-MIT","LICENSE-APACHE" -DestinationPath "dist\ctdozlite-$($env:VERSION)-portable-windows-x86_64.zip" -Force
-          iscc "/DMyAppVersion=$($env:VERSION)" packaging\windows\installer.iss
+          iscc "/DMyAppVersion=$($env:VERSION)" "/DMyAppNumericVersion=$($env:NUMERIC_VERSION)" packaging\windows\installer.iss
           Move-Item dist\ctdozlite-setup-windows-x86_64.exe "dist\ctdozlite-$($env:VERSION)-setup-windows-x86_64.exe" -Force
       - uses: actions/upload-artifact@v4
         with:
@@ -435,6 +449,7 @@ jobs:
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
+      IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -476,6 +491,7 @@ jobs:
               "schema_version": 1,
               "version": ver,
               "tag_name": tag,
+              "prerelease": os.environ.get("IS_PRERELEASE") == "true",
               "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "repository": repo,
               "release_url": f"{repo}/releases/tag/{tag}",
@@ -502,6 +518,8 @@ jobs:
         with:
           tag_name: ${{ needs.prepare.outputs.tag_name }}
           name: ctdozlite ${{ needs.prepare.outputs.tag_name }}
+          prerelease: ${{ needs.prepare.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.is_prerelease == 'true' && 'false' || 'true' }}
           files: release_assets/*
           generate_release_notes: true
           body_path: release-notes.md

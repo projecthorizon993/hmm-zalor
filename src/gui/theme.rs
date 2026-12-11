@@ -1071,7 +1071,37 @@ pub(super) fn draw_icon_settings(painter: &egui::Painter, center: Pos2, size: f3
     draw_lucide_icon(painter, center, lucide::SETTINGS, size, color);
 }
 pub(super) fn draw_icon_feed(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
-    draw_lucide_icon(painter, center, lucide::NEWSPAPER, size, color);
+    let w = (size * 0.78).max(10.0);
+    let h = (size * 0.82).max(10.0);
+    let sw = (size * 0.085).clamp(1.3, 1.8);
+    let card = Rect::from_center_size(center, Vec2::new(w, h));
+    painter.rect_stroke(card, Rounding::same(3.0), Stroke::new(sw, color));
+    let pad_x = w * 0.20;
+    let left = card.left() + pad_x;
+    let right = card.right() - pad_x;
+    let y1 = card.top() + h * 0.30;
+    let y2 = card.top() + h * 0.52;
+    let y3 = card.top() + h * 0.74;
+    painter.line_segment([Pos2::new(left, y1), Pos2::new(right, y1)], Stroke::new(sw, color));
+    painter.line_segment([Pos2::new(left, y2), Pos2::new(right, y2)], Stroke::new(sw, color));
+    painter.line_segment(
+        [Pos2::new(left, y3), Pos2::new(left + (right - left) * 0.62, y3)],
+        Stroke::new(sw, color),
+    );
+}
+
+pub(super) fn draw_icon_hourglass(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let hw = (size * 0.32).max(4.0);
+    let hh = (size * 0.42).max(5.5);
+    let sw = (size * 0.095).clamp(1.3, 1.8);
+    let top_l = Pos2::new(center.x - hw, center.y - hh);
+    let top_r = Pos2::new(center.x + hw, center.y - hh);
+    let bot_l = Pos2::new(center.x - hw, center.y + hh);
+    let bot_r = Pos2::new(center.x + hw, center.y + hh);
+    painter.line_segment([top_l, top_r], Stroke::new(sw, color));
+    painter.line_segment([bot_l, bot_r], Stroke::new(sw, color));
+    painter.line_segment([top_l, bot_r], Stroke::new(sw, color));
+    painter.line_segment([top_r, bot_l], Stroke::new(sw, color));
 }
 
 pub(super) fn draw_icon_drawer(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
@@ -1833,4 +1863,46 @@ pub(super) fn context_menu_divider(ui: &mut egui::Ui, pal: &ThemePalette) {
         [Pos2::new(rect.left() + 6.0, y), Pos2::new(rect.right() - 6.0, y)],
         Stroke::new(1.0_f32, pal.border),
     );
+}
+
+/// Full-width clickable row with text selection disabled so child labels never steal hover/clicks with an I-beam cursor.
+pub fn clickable_row_with_bg(
+    ui: &mut egui::Ui,
+    hover_fill: Color32,
+    min_height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let resp = ui
+        .scope(|ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.horizontal(|ui| {
+                ui.set_min_width(ui.available_width());
+                ui.set_min_height(min_height);
+                add_contents(ui);
+            })
+            .response
+        })
+        .inner
+        .interact(Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().set(
+            bg_idx,
+            egui::Shape::rect_filled(
+                resp.rect.expand2(Vec2::new(6.0, 2.0)),
+                Rounding::same(6.0),
+                hover_fill,
+            ),
+        );
+    }
+    resp
+}
+
+pub(super) fn clickable_full_row(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    clickable_row_with_bg(ui, pal.bg_hover, 26.0, add_contents)
 }

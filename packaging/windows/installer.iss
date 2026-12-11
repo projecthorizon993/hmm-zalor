@@ -5,6 +5,9 @@
 #ifndef MyAppVersion
 #define MyAppVersion "0.0.0"
 #endif
+#ifndef MyAppNumericVersion
+#define MyAppNumericVersion MyAppVersion
+#endif
 #define MyAppPublisher "ctdoteam1110"
 #define MyAppURL "https://github.com/ctdoteam1110/ctdozlite"
 #define MyAppExeName "ctdozlite.exe"
@@ -31,12 +34,12 @@ SetupIconFile=..\..\src\assets\app_icon.ico
 Compression=zip/9
 SolidCompression=no
 SignedUninstaller=no
-VersionInfoVersion={#MyAppVersion}.0
+VersionInfoVersion={#MyAppNumericVersion}.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription=ctdozlite Native Desktop Client Installer
 VersionInfoTextVersion={#MyAppVersion}
 VersionInfoProductName={#MyAppName}
-VersionInfoProductVersion={#MyAppVersion}.0
+VersionInfoProductVersion={#MyAppNumericVersion}.0
 VersionInfoCopyright=Copyright (C) 2026 ctdoteam1110 (MIT OR Apache-2.0)
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible

@@ -296,6 +296,76 @@ pub fn ffmpeg_command() -> std::process::Command {
     cmd
 }
 
+/// Execute a subprocess with concurrent bounded `stdin` writer, bounded `stdout` reader, and hard timeout kill.
+pub fn run_bounded_pipe_command(
+    cmd: &mut std::process::Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: std::time::Duration,
+    max_output_bytes: usize,
+) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    cmd.stdin(if stdin_bytes.is_some() {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    })
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdin_thread = stdin_bytes.and_then(|bytes| {
+        child.stdin.take().map(|mut stdin| {
+            let payload = bytes.to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&payload);
+                drop(stdin);
+            })
+        })
+    });
+    let stdout_thread = child.stdout.take().map(|stdout| {
+        std::thread::spawn(move || {
+            let cap = max_output_bytes.saturating_add(1) as u64;
+            let mut buf = Vec::new();
+            let _ = stdout.take(cap).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let start = std::time::Instant::now();
+    let mut killed = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    killed = true;
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                killed = true;
+                break None;
+            }
+        }
+    };
+    let output = stdout_thread
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if let Some(h) = stdin_thread {
+        let _ = h.join();
+    }
+    if killed || !status.is_some_and(|s| s.success()) {
+        return None;
+    }
+    if output.is_empty() || output.len() > max_output_bytes {
+        return None;
+    }
+    Some(output)
+}
+
 /// Check whether `ffmpeg` is available and passes `-version` (caches only verified path, never poisons missing).
 pub fn is_ffmpeg_available() -> bool {
     let Some(exe) = resolve_ffmpeg_exe() else {

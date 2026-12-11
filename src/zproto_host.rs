@@ -36,6 +36,13 @@ use wasmtime::{Caller, Engine, Extern, Func, Instance, Linker, Memory, Module, S
 
 static COMPILED_MODULE: Mutex<Option<([u8; 32], Module)>> = Mutex::new(None);
 
+/// Drop the cached Cranelift-compiled WASM module to free JIT memory once Sync V2 is idle.
+pub fn release_compiled_cache() {
+    if let Ok(mut guard) = COMPILED_MODULE.try_lock() {
+        *guard = None;
+    }
+}
+
 // WASM location (same order as scripts/sync_v2_helper.js findWasm)
 
 /// Folder inside the data folder where a user can drop `libzproto_wasm_bg.*.wasm`.
